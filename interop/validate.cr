@@ -5,7 +5,7 @@
 #
 # Optional environment overrides:
 #   CONTAINER_CLI  - force `docker` or `container` (auto-detected by default)
-#   MINIO_IMAGE    - container image (default: minio/minio:latest)
+#   MINIO_IMAGE    - container image (default: cgr.dev/chainguard/minio:latest)
 
 require "digest/sha256"
 require "http/client"
@@ -13,7 +13,7 @@ require "socket"
 require "uri"
 require "../src/object-store-s3"
 
-MINIO_IMAGE = ENV["MINIO_IMAGE"]? || "minio/minio:latest"
+MINIO_IMAGE = ENV["MINIO_IMAGE"]? || "cgr.dev/chainguard/minio:latest"
 ACCESS_KEY  = "minioadmin"
 SECRET_KEY  = "minioadmin"
 REGION      = "us-east-1"
