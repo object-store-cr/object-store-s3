@@ -1,0 +1,14 @@
+/lib/
+/bin/
+/.shards/
+/docs/
+*.dwarf
+*.dSYM
+*.o
+*.a
+*.dylib
+*.so
+target/
+.DS_Store
+
+/shard.lock
