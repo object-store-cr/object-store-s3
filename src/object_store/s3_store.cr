@@ -691,7 +691,7 @@ module ObjectStore
       end
     end
 
-    def head_size(path : String) : Int64
+    def head(path : String) : ObjectMeta
       resource = object_resource(path)
       execute_signed("HEAD", resource) do |resp|
         unless resp.success?
@@ -700,12 +700,26 @@ module ObjectStore
           end
           raise Error.new("S3ObjectStore HEAD #{path.inspect} failed (#{resp.status_code})")
         end
-        if cl = resp.headers["Content-Length"]?
-          cl.to_i64
-        else
-          raise Error.new("S3ObjectStore HEAD #{path.inspect} missing Content-Length header")
-        end
+        size = if cl = resp.headers["Content-Length"]?
+                 cl.to_i64
+               else
+                 raise Error.new("S3ObjectStore HEAD #{path.inspect} missing Content-Length header")
+               end
+        last_mod = resp.headers["Last-Modified"]?.try { |lm| HTTP.parse_time(lm) rescue nil }
+        etag = resp.headers["ETag"]?
+        version = resp.headers["x-amz-version-id"]?
+        ObjectMeta.new(
+          path: path.lstrip('/'),
+          size: size,
+          last_modified: last_mod,
+          e_tag: etag,
+          version: version,
+        )
       end
+    end
+
+    def head_size(path : String) : Int64
+      head(path).size
     end
 
     def put(path : String, data : Bytes) : Nil
@@ -728,6 +742,37 @@ module ObjectStore
         end
       else
         put_single_object_conditional(path, data)
+      end
+    end
+
+    # Conditional write supporting `PutMode::Overwrite`, `PutMode::Create`
+    # (`If-None-Match: *`), and `PutMode.update(e_tag)` (`If-Match: <etag>`).
+    def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
+      case mode.kind
+      when .overwrite?
+        if data.size.to_i64 >= @multipart_threshold && data.size > 0
+          put_multipart(path, data)
+          head(path)
+        else
+          put_single_object_meta(path, data)
+        end
+      when .create?
+        if data.size.to_i64 >= @multipart_threshold && data.size > 0
+          put_multipart(path, data, if_none_match: "*")
+          head(path)
+        else
+          put_single_object_meta(path, data, if_none_match: "*")
+        end
+      when .update?
+        expected = mode.e_tag.not_nil!
+        if data.size.to_i64 >= @multipart_threshold && data.size > 0
+          put_multipart(path, data, if_match: expected)
+          head(path)
+        else
+          put_single_object_meta(path, data, if_match: expected)
+        end
+      else
+        raise ArgumentError.new("Unsupported PutMode: #{mode.kind}")
       end
     end
 
@@ -843,15 +888,34 @@ module ObjectStore
       data : Bytes,
       content_type : String = "application/octet-stream",
       if_none_match : String? = nil,
+      if_match : String? = nil,
     ) : Nil
+      put_single_object_meta(
+        path,
+        data,
+        content_type: content_type,
+        if_none_match: if_none_match,
+        if_match: if_match,
+      )
+      nil
+    end
+
+    protected def put_single_object_meta(
+      path : String,
+      data : Bytes,
+      content_type : String = "application/octet-stream",
+      if_none_match : String? = nil,
+      if_match : String? = nil,
+    ) : ObjectMeta
       resource = object_resource(path)
       headers = HTTP::Headers.new
       headers["Content-Type"] = content_type
       headers["If-None-Match"] = if_none_match if if_none_match
+      headers["If-Match"] = if_match if if_match
       apply_sse_headers(headers)
 
       execute_signed("PUT", resource, headers: headers, body: data) do |resp|
-        if if_none_match && (resp.status_code == 412 || resp.status_code == 409)
+        if (if_none_match || if_match) && (resp.status_code == 412 || resp.status_code == 409 || (if_match && resp.status_code == 404))
           body = read_body_string(resp)
           raise PreconditionFailedError.new("S3ObjectStore PUT #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
         end
@@ -860,7 +924,16 @@ module ObjectStore
           raise Error.new("S3ObjectStore PUT #{path.inspect} failed (#{resp.status_code}): #{body}")
         end
         drain_response_body_quietly(resp)
-        nil
+        etag = resp.headers["ETag"]?
+        last_mod = resp.headers["Last-Modified"]?.try { |lm| HTTP.parse_time(lm) rescue nil }
+        version = resp.headers["x-amz-version-id"]?
+        ObjectMeta.new(
+          path: path.lstrip('/'),
+          size: data.size.to_i64,
+          last_modified: last_mod,
+          e_tag: etag,
+          version: version,
+        )
       end
     end
 
@@ -944,6 +1017,7 @@ module ObjectStore
       upload_id : String,
       parts : Array({Int32, String}),
       if_none_match : String? = nil,
+      if_match : String? = nil,
     ) : Nil
       params = URI::Params.new
       params["uploadId"] = upload_id
@@ -953,10 +1027,11 @@ module ObjectStore
       headers = HTTP::Headers.new
       headers["Content-Type"] = "application/xml"
       headers["If-None-Match"] = if_none_match if if_none_match
+      headers["If-Match"] = if_match if if_match
 
       execute_signed("POST", resource, headers: headers, body: xml_payload) do |resp|
         body = read_body_string(resp)
-        if if_none_match && (resp.status_code == 412 || resp.status_code == 409)
+        if (if_none_match || if_match) && (resp.status_code == 412 || resp.status_code == 409 || (if_match && resp.status_code == 404))
           raise PreconditionFailedError.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
         end
         unless resp.success?
@@ -993,6 +1068,7 @@ module ObjectStore
       path : String,
       data : Bytes,
       if_none_match : String? = nil,
+      if_match : String? = nil,
     ) : Nil
       upload_id = create_multipart_upload(path)
       part_size = @multipart_part_size.to_i32
@@ -1052,7 +1128,7 @@ module ObjectStore
           end
         end
 
-        complete_multipart_upload(path, upload_id, parts, if_none_match: if_none_match)
+        complete_multipart_upload(path, upload_id, parts, if_none_match: if_none_match, if_match: if_match)
       rescue ex
         abort_multipart_upload(path, upload_id) rescue nil
         raise ex
