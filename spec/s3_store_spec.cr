@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "awscr-signer"
 require "base64"
 require "digest/md5"
 require "digest/sha256"
@@ -2000,5 +2001,393 @@ describe ObjectStore::S3ObjectStore do
       "p/dec/hex/uni\u{2603}.bin",
       "p/raw<&>key.vortex",
     ])
+  end
+
+  it "raises ObjectStore::Error from exists? on 403 and 500 and returns false only on 404" do
+    bucket_name = "exists-err-bucket"
+    mock = MockHttpServer.new do |ctx|
+      key = URI.decode(ctx.request.path.lchop("/#{bucket_name}/"))
+      case key
+      when "present.txt"
+        ctx.response.headers["Content-Length"] = "5"
+        ctx.response.status_code = 200
+      when "missing.txt"
+        ctx.response.status_code = 404
+      when "forbidden.txt"
+        ctx.response.status_code = 403
+      when "server-err.txt"
+        ctx.response.status_code = 500
+      else
+        ctx.response.status_code = 400
+      end
+    end
+
+    begin
+      s3 = ObjectStore::S3ObjectStore.new(
+        bucket: bucket_name,
+        region: "us-east-1",
+        access_key: "AKIA_EX",
+        secret_key: "SECRET_EX",
+        endpoint: mock.endpoint,
+        max_retries: 0,
+      )
+      begin
+        s3.exists?("present.txt").should be_true
+        s3.exists?("missing.txt").should be_false
+        expect_raises(ObjectStore::Error, /403/) { s3.exists?("forbidden.txt") }
+        expect_raises(ObjectStore::Error, /500/) { s3.exists?("server-err.txt") }
+        expect_raises(ObjectStore::Error, /400/) { s3.exists?("bad-req.txt") }
+      ensure
+        s3.close
+      end
+    ensure
+      mock.close
+    end
+  end
+
+  it "safely handles UTF-16 surrogate character references in decode_xml_entities" do
+    xml = <<-XML
+      <?xml version="1.0" encoding="UTF-8"?>
+      <ListBucketResult>
+        <IsTruncated>false</IsTruncated>
+        <Contents><Key>p/surrogate-&#xD800;-&#xDFFF;-&#55296;-valid-&#x2603;.txt</Key></Contents>
+      </ListBucketResult>
+      XML
+
+    res = ObjectStore::S3ObjectStore.parse_list_v2_xml(xml, "p/")
+    res.keys.should eq(["p/surrogate-&#xD800;-&#xDFFF;-&#55296;-valid-\u{2603}.txt"])
+  end
+
+  it "hashes literal UNSIGNED-PAYLOAD bodies and respects IO::Memory#pos in S3SigV4" do
+    literal = "UNSIGNED-PAYLOAD"
+    expected_hash = Digest::SHA256.hexdigest(literal)
+
+    req_str = HTTP::Request.new("PUT", "/b/k", HTTP::Headers{"Host" => "s3.us-east-1.amazonaws.com"}, literal)
+    ObjectStore::S3SigV4.sign(
+      request: req_str,
+      region: "us-east-1",
+      access_key: "AKIA",
+      secret_key: "SECRET",
+    )
+    req_str.headers["X-Amz-Content-Sha256"].should eq(expected_hash)
+
+    mem = IO::Memory.new(literal.to_slice, writable: false)
+    req_mem = HTTP::Request.new("PUT", "/b/k", HTTP::Headers{"Host" => "s3.us-east-1.amazonaws.com"}, mem)
+    ObjectStore::S3SigV4.sign(
+      request: req_mem,
+      region: "us-east-1",
+      access_key: "AKIA",
+      secret_key: "SECRET",
+    )
+    req_mem.headers["X-Amz-Content-Sha256"].should eq(expected_hash)
+
+    # IO::Memory with non-zero pos hashes only the unread tail
+    partial = IO::Memory.new("prefix-payload".to_slice, writable: false)
+    partial.pos = 7
+    req_partial = HTTP::Request.new("PUT", "/b/k", HTTP::Headers{"Host" => "s3.us-east-1.amazonaws.com"}, partial)
+    ObjectStore::S3SigV4.sign(
+      request: req_partial,
+      region: "us-east-1",
+      access_key: "AKIA",
+      secret_key: "SECRET",
+    )
+    req_partial.headers["X-Amz-Content-Sha256"].should eq(Digest::SHA256.hexdigest("payload"))
+  end
+
+  it "supports native list_with_delimiter using ListObjectsV2 delimiter=/ without HEAD calls" do
+    bucket_name = "delim-bucket"
+    head_calls = 0
+    seen_delimiters = [] of String?
+
+    mock = MockHttpServer.new do |ctx|
+      if ctx.request.method == "HEAD"
+        head_calls += 1
+        ctx.response.status_code = 200
+        next
+      end
+
+      qp = ctx.request.query_params
+      seen_delimiters << qp["delimiter"]?
+      token = qp["continuation-token"]?
+
+      xml = if token.nil?
+              <<-XML
+              <?xml version="1.0" encoding="UTF-8"?>
+              <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Name>#{bucket_name}</Name>
+                <Prefix>data/</Prefix>
+                <Delimiter>/</Delimiter>
+                <IsTruncated>true</IsTruncated>
+                <NextContinuationToken>page2</NextContinuationToken>
+                <Contents>
+                  <Key>data/b.parquet</Key>
+                  <LastModified>2026-12-22T08:00:00Z</LastModified>
+                  <ETag>"etag-b"</ETag>
+                  <Size>2048</Size>
+                </Contents>
+                <CommonPrefixes><Prefix>data/year=2025/</Prefix></CommonPrefixes>
+              </ListBucketResult>
+              XML
+            else
+              <<-XML
+              <?xml version="1.0" encoding="UTF-8"?>
+              <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Name>#{bucket_name}</Name>
+                <Prefix>data/</Prefix>
+                <Delimiter>/</Delimiter>
+                <IsTruncated>false</IsTruncated>
+                <Contents>
+                  <Key>data/a.parquet</Key>
+                  <LastModified>2026-12-22T09:00:00Z</LastModified>
+                  <ETag>"etag-a"</ETag>
+                  <Size>1024</Size>
+                </Contents>
+                <CommonPrefixes><Prefix>data/year=2026/</Prefix></CommonPrefixes>
+              </ListBucketResult>
+              XML
+            end
+
+      ctx.response.headers["Content-Type"] = "application/xml"
+      ctx.response.status_code = 200
+      ctx.response.print(xml)
+    end
+
+    begin
+      s3 = ObjectStore::S3ObjectStore.new(
+        bucket: bucket_name,
+        region: "us-east-1",
+        access_key: "AKIA_DELIM",
+        secret_key: "SECRET_DELIM",
+        endpoint: mock.endpoint,
+      )
+      begin
+        result = s3.list_with_delimiter("data/")
+        head_calls.should eq(0)
+        seen_delimiters.should eq(["/", "/"])
+        result.common_prefixes.should eq(["data/year=2025/", "data/year=2026/"])
+        result.objects.map(&.path).should eq(["data/a.parquet", "data/b.parquet"])
+        result.objects[0].size.should eq(1024_i64)
+        result.objects[0].e_tag.should eq(%("etag-a"))
+        result.objects[0].last_modified.should eq(Time.utc(2026, 12, 22, 9, 0, 0))
+        result.objects[1].size.should eq(2048_i64)
+        result.objects[1].e_tag.should eq(%("etag-b"))
+      ensure
+        s3.close
+      end
+    ensure
+      mock.close
+    end
+  end
+
+  it "supports native server-side copy and copy_if_not_exists via x-amz-copy-source" do
+    bucket_name = "copy-bucket"
+    objects = {"src/year=2026/a.txt" => "hello-copy".to_slice}
+    observed_copy_sources = [] of String?
+    get_calls = 0
+
+    mock = MockHttpServer.new do |ctx|
+      key = URI.decode(ctx.request.path.lchop("/#{bucket_name}/"))
+      case ctx.request.method
+      when "GET"
+        get_calls += 1
+        if data = objects[key]?
+          ctx.response.status_code = 200
+          ctx.response.write(data)
+        else
+          ctx.response.status_code = 404
+        end
+      when "PUT"
+        copy_src = ctx.request.headers["x-amz-copy-source"]?
+        observed_copy_sources << copy_src
+        inm = ctx.request.headers["If-None-Match"]?
+        if copy_src
+          src_key = URI.decode(copy_src.lchop("/#{bucket_name}/"))
+          unless src_data = objects[src_key]?
+            ctx.response.status_code = 404
+            ctx.response.print("<Error><Code>NoSuchKey</Code></Error>")
+            next
+          end
+          if inm == "*" && objects.has_key?(key)
+            ctx.response.status_code = 412
+            ctx.response.print("<Error><Code>PreconditionFailed</Code></Error>")
+            next
+          end
+          objects[key] = src_data.dup
+          ctx.response.status_code = 200
+          ctx.response.print(%(<CopyObjectResult><ETag>"copied"</ETag></CopyObjectResult>))
+        else
+          objects[key] = ctx.request.body.try(&.getb_to_end) || Bytes.empty
+          ctx.response.status_code = 200
+        end
+      end
+    end
+
+    begin
+      s3 = ObjectStore::S3ObjectStore.new(
+        bucket: bucket_name,
+        region: "us-east-1",
+        access_key: "AKIA_COPY",
+        secret_key: "SECRET_COPY",
+        endpoint: mock.endpoint,
+        max_retries: 0,
+      )
+      begin
+        # Server-side copy does not issue a GET
+        s3.copy("src/year=2026/a.txt", "dst/b.txt")
+        get_calls.should eq(0)
+        observed_copy_sources.last.should eq("/copy-bucket/src/year%3D2026/a.txt")
+        String.new(s3.get("dst/b.txt")).should eq("hello-copy")
+
+        # copy_if_not_exists succeeds when destination is absent
+        s3.copy_if_not_exists("src/year=2026/a.txt", "dst/c.txt")
+        String.new(s3.get("dst/c.txt")).should eq("hello-copy")
+
+        # copy_if_not_exists raises PreconditionFailedError when destination exists
+        expect_raises(ObjectStore::PreconditionFailedError) do
+          s3.copy_if_not_exists("src/year=2026/a.txt", "dst/c.txt")
+        end
+
+        # copy raises NotFoundError when source is missing
+        expect_raises(ObjectStore::NotFoundError) do
+          s3.copy("src/missing.txt", "dst/d.txt")
+        end
+      ensure
+        s3.close
+      end
+    ensure
+      mock.close
+    end
+  end
+
+  it "supports single-RPC native get_opts with If-Match and If-None-Match" do
+    bucket_name = "get-opts-bucket"
+    objects = {"obj.txt" => {"payload-v1".to_slice, %("etag-v1")}}
+    head_calls = 0
+
+    mock = MockHttpServer.new do |ctx|
+      key = URI.decode(ctx.request.path.lchop("/#{bucket_name}/"))
+      if ctx.request.method == "HEAD"
+        head_calls += 1
+        ctx.response.status_code = 200
+        next
+      end
+
+      entry = objects[key]?
+      unless entry
+        ctx.response.status_code = 404
+        ctx.response.print("<Error><Code>NoSuchKey</Code></Error>")
+        next
+      end
+      data, etag = entry
+      if im = ctx.request.headers["If-Match"]?
+        if im != etag
+          ctx.response.status_code = 412
+          ctx.response.print("<Error><Code>PreconditionFailed</Code></Error>")
+          next
+        end
+      end
+      if inm = ctx.request.headers["If-None-Match"]?
+        if inm == etag
+          ctx.response.status_code = 304
+          next
+        end
+      end
+      ctx.response.headers["ETag"] = etag
+      ctx.response.status_code = 200
+      ctx.response.write(data)
+    end
+
+    begin
+      s3 = ObjectStore::S3ObjectStore.new(
+        bucket: bucket_name,
+        region: "us-east-1",
+        access_key: "AKIA_GO",
+        secret_key: "SECRET_GO",
+        endpoint: mock.endpoint,
+        max_retries: 0,
+      )
+      begin
+        # Matching If-Match returns bytes
+        String.new(s3.get_opts("obj.txt", ObjectStore::GetOptions.new(if_match: %("etag-v1")))).should eq("payload-v1")
+        # Non-matching If-Match raises PreconditionFailedError
+        expect_raises(ObjectStore::PreconditionFailedError) do
+          s3.get_opts("obj.txt", ObjectStore::GetOptions.new(if_match: %("etag-other")))
+        end
+        # Matching If-None-Match raises NotModifiedError
+        expect_raises(ObjectStore::NotModifiedError) do
+          s3.get_opts("obj.txt", ObjectStore::GetOptions.new(if_none_match: %("etag-v1")))
+        end
+        # Non-matching If-None-Match returns bytes
+        String.new(s3.get_opts("obj.txt", ObjectStore::GetOptions.new(if_none_match: %("etag-old")))).should eq("payload-v1")
+        # Missing key raises NotFoundError
+        expect_raises(ObjectStore::NotFoundError) do
+          s3.get_opts("missing.txt", ObjectStore::GetOptions.new(if_match: %("etag-v1")))
+        end
+        head_calls.should eq(0)
+      ensure
+        s3.close
+      end
+    ensure
+      mock.close
+    end
+  end
+
+  it "raises IO::Error when checking out from a closed S3ConnectionPool and evicts idle-expired clients" do
+    pool = ObjectStore::S3ConnectionPool.new(
+      host: "127.0.0.1",
+      port: 80,
+      max_pool_size: 2,
+      max_active_connections: 2,
+      idle_timeout: 20.milliseconds,
+    )
+    c1 = pool.checkout
+    pool.created_count.should eq(1_i64)
+    pool.checkin(c1)
+    pool.idle_size.should eq(1)
+
+    # Wait past idle_timeout -> next checkout discards stale client and builds a fresh one
+    sleep 35.milliseconds
+    c2 = pool.checkout
+    pool.created_count.should eq(2_i64)
+    pool.checkin(c2)
+
+    pool.close
+    expect_raises(IO::Error, /closed/) { pool.checkout }
+    pool.active_connections.should eq(0)
+  end
+
+  it "falls back to still-valid cached credentials on proactive refresh failure and caches active provider in chain" do
+    calls = Atomic(Int32).new(0)
+    prov = ObjectStore::ProcCredentialsProvider.new(refresh_buffer: 5.seconds) do
+      n = calls.add(1) + 1
+      if n == 1
+        ObjectStore::S3Credentials.new("AK_1", "SK_1", expires_at: Time.utc + 2.seconds)
+      else
+        raise ObjectStore::Error.new("transient STS outage")
+      end
+    end
+
+    c1 = prov.credentials
+    c1.access_key_id.should eq("AK_1")
+    prov.refresh_count.should eq(1_i64)
+
+    # Within refresh_buffer (2s < 5s) but not hard-expired: refresh fails -> falls back to AK_1
+    c2 = prov.credentials
+    c2.access_key_id.should eq("AK_1")
+    calls.get.should eq(2)
+
+    # CredentialsProviderChain caches active working provider index
+    failing_calls = Atomic(Int32).new(0)
+    failing_prov = ObjectStore::ProcCredentialsProvider.new do
+      failing_calls.add(1)
+      raise ObjectStore::Error.new("unconfigured")
+    end
+    static_prov = ObjectStore::StaticCredentialsProvider.new("AK_STATIC", "SK_STATIC")
+    chain = ObjectStore::CredentialsProviderChain.new([failing_prov, static_prov] of ObjectStore::CredentialsProvider)
+
+    chain.credentials.access_key_id.should eq("AK_STATIC")
+    chain.credentials.access_key_id.should eq("AK_STATIC")
+    chain.credentials.access_key_id.should eq("AK_STATIC")
+    failing_calls.get.should eq(1)
   end
 end

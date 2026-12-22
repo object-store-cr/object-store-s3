@@ -6,7 +6,6 @@ require "sync"
 require "uri"
 require "wait_group"
 require "xml"
-require "awscr-signer"
 require "object-store"
 require "./s3/credentials"
 require "./s3/connection_pool"
@@ -87,6 +86,9 @@ module ObjectStore
     @base_uri : URI
     @host_header : String
     @base_path : String
+    @encoded_bucket : String
+    @bucket_resource : String
+    @object_prefix : String
 
     # AWS SigV4 RFC 3986 path encoding: percent-encodes every byte except
     # unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) and `/`.
@@ -334,7 +336,7 @@ module ObjectStore
                 io.write_byte('\''.ord.to_u8)
               elsif ent_len >= 2 && ent_ptr[0] == '#'.ord.to_u8
                 cp = parse_xml_char_ref(ent_ptr + 1, ent_len - 1)
-                if cp >= 0 && cp <= 0x10ffff
+                if cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)
                   io << cp.chr
                 else
                   io.write(Slice.new(ptr + i, semi - i + 1))
@@ -467,6 +469,7 @@ module ObjectStore
       raise ArgumentError.new("max_retries must be non-negative") if @max_retries < 0
       raise ArgumentError.new("multipart_threshold must be positive") if @multipart_threshold <= 0_i64
       raise ArgumentError.new("multipart_part_size must be positive") if @multipart_part_size <= 0_i64
+      raise ArgumentError.new("multipart_part_size must be <= #{Int32::MAX}") if @multipart_part_size > Int32::MAX.to_i64
       raise ArgumentError.new("multipart_concurrency must be positive") if @multipart_concurrency <= 0
 
       @credentials_provider = if prov = credentials_provider
@@ -502,8 +505,21 @@ module ObjectStore
 
       default_port = @use_tls ? 443 : 80
       host_name = @base_uri.host.not_nil!
+      formatted_host = (host_name.includes?(':') && !host_name.starts_with?('[')) ? "[#{host_name}]" : host_name
       port = @base_uri.port
-      @host_header = (port && port != default_port) ? "#{host_name}:#{port}" : host_name
+      @host_header = (port && port != default_port) ? "#{formatted_host}:#{port}" : formatted_host
+
+      @encoded_bucket = S3ObjectStore.encode_s3_path(@bucket)
+      @bucket_resource = if @path_style
+                           "#{@base_path}/#{@encoded_bucket}"
+                         else
+                           @base_path.empty? ? "/" : @base_path
+                         end
+      @object_prefix = if @path_style
+                         "#{@base_path}/#{@encoded_bucket}/"
+                       else
+                         "#{@base_path}/"
+                       end
 
       tls_param : Bool | OpenSSL::SSL::Context::Client = if @use_tls
         ctx = tls_context || OpenSSL::SSL::Context::Client.new
@@ -655,10 +671,52 @@ module ObjectStore
       end
     end
 
+    # Single-RPC conditional GET supporting `if_match` (`PreconditionFailedError`
+    # on HTTP 412) and `if_none_match` (`NotModifiedError` on HTTP 304).
+    def get_opts(path : String, options : GetOptions) : Bytes
+      resource = object_resource(path)
+      headers : HTTP::Headers? = nil
+      if options.if_match || options.if_none_match
+        hdrs = HTTP::Headers.new
+        if im = options.if_match
+          hdrs["If-Match"] = im
+        end
+        if inm = options.if_none_match
+          hdrs["If-None-Match"] = inm
+        end
+        headers = hdrs
+      end
+
+      execute_signed("GET", resource, headers: headers) do |resp|
+        case resp.status_code
+        when 304
+          drain_response_body_quietly(resp)
+          raise NotModifiedError.new("S3ObjectStore GET #{path.inspect} not modified (304)")
+        when 412
+          body = read_body_string(resp)
+          raise PreconditionFailedError.new("S3ObjectStore GET #{path.inspect} precondition failed (412): #{body}")
+        when 404
+          body = read_body_string(resp)
+          raise NotFoundError.new("S3ObjectStore GET #{path.inspect} failed (404): #{body}")
+        else
+          if resp.success?
+            read_body_bytes(resp)
+          else
+            body = read_body_string(resp)
+            raise Error.new("S3ObjectStore GET #{path.inspect} failed (#{resp.status_code}): #{body}")
+          end
+        end
+      end
+    end
+
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       return Bytes.empty if length <= 0_i64
       start = offset < 0_i64 ? 0_i64 : offset
-      end_byte = start + length - 1_i64
+      end_byte = if (length - 1_i64) > (Int64::MAX - start)
+                   Int64::MAX
+                 else
+                   start + length - 1_i64
+                 end
 
       resource = object_resource(path)
       headers = HTTP::Headers.new
@@ -754,14 +812,12 @@ module ObjectStore
       when .overwrite?
         if data.size.to_i64 >= @multipart_threshold && data.size > 0
           put_multipart(path, data)
-          head(path)
         else
           put_single_object_meta(path, data)
         end
       when .create?
         if data.size.to_i64 >= @multipart_threshold && data.size > 0
           put_multipart(path, data, if_none_match: "*")
-          head(path)
         else
           put_single_object_meta(path, data, if_none_match: "*")
         end
@@ -769,7 +825,6 @@ module ObjectStore
         expected = mode.e_tag.not_nil!
         if data.size.to_i64 >= @multipart_threshold && data.size > 0
           put_multipart(path, data, if_match: expected)
-          head(path)
         else
           put_single_object_meta(path, data, if_match: expected)
         end
@@ -781,8 +836,25 @@ module ObjectStore
     def exists?(path : String) : Bool
       resource = object_resource(path)
       execute_signed("HEAD", resource) do |resp|
-        resp.success?
+        if resp.success?
+          true
+        elsif resp.status_code == 404
+          false
+        else
+          raise Error.new("S3ObjectStore HEAD #{path.inspect} failed (#{resp.status_code})")
+        end
       end
+    end
+
+    # Server-side S3 CopyObject (`PUT` with `x-amz-copy-source`).
+    def copy(from : String, to : String) : Nil
+      copy_object(from, to, if_none_match: nil)
+    end
+
+    # Server-side conditional S3 CopyObject (`PUT` with `x-amz-copy-source` and
+    # `If-None-Match: *`), raising `PreconditionFailedError` if `to` exists.
+    def copy_if_not_exists(from : String, to : String) : Nil
+      copy_object(from, to, if_none_match: "*")
     end
 
     def delete(path : String) : Nil
@@ -881,6 +953,70 @@ module ObjectStore
       end
 
       keys.sort!
+    end
+
+    # Native S3 `ListObjectsV2` with `delimiter=/`, returning immediate child
+    # `ObjectMeta` entries and common `/`-delimited directory prefixes without
+    # issuing per-object `HEAD` RPCs.
+    def list_with_delimiter(prefix : String = "") : ListResult
+      clean_prefix = prefix.lstrip('/')
+      objects = [] of ObjectMeta
+      prefixes = Set(String).new
+      continuation_token : String? = nil
+
+      loop do
+        params = URI::Params.new
+        params["list-type"] = "2"
+        params["delimiter"] = "/"
+        params["prefix"] = clean_prefix unless clean_prefix.empty?
+        if token = continuation_token
+          params["continuation-token"] = token
+        end
+        resource = "#{bucket_resource}?#{params}"
+
+        xml_body = execute_signed("GET", resource) do |resp|
+          body = read_body_string(resp)
+          unless resp.success?
+            raise Error.new("S3ObjectStore LIST_WITH_DELIMITER #{prefix.inspect} failed (#{resp.status_code}): #{body}")
+          end
+          body
+        end
+
+        doc = XML.parse(xml_body)
+        doc.xpath_nodes("//*[local-name()='Contents']").each do |node|
+          key = node.xpath_node("*[local-name()='Key']").try(&.content)
+          next if key.nil? || key.empty?
+          next unless clean_prefix.empty? || key.starts_with?(clean_prefix)
+          size = node.xpath_node("*[local-name()='Size']").try(&.content.to_i64?) || 0_i64
+          last_mod = node.xpath_node("*[local-name()='LastModified']").try { |n| Time.parse_rfc3339(n.content) rescue nil }
+          etag = node.xpath_node("*[local-name()='ETag']").try(&.content)
+          etag = nil if etag && etag.empty?
+          objects << ObjectMeta.new(
+            path: key,
+            size: size,
+            last_modified: last_mod,
+            e_tag: etag,
+          )
+        end
+
+        doc.xpath_nodes("//*[local-name()='CommonPrefixes']/*[local-name()='Prefix']").each do |pnode|
+          p = pnode.content
+          next if p.empty?
+          next unless clean_prefix.empty? || p.starts_with?(clean_prefix)
+          prefixes << p
+        end
+
+        truncated = doc.xpath_node("//*[local-name()='IsTruncated']").try(&.content.strip.downcase) == "true"
+        next_token = doc.xpath_node("//*[local-name()='NextContinuationToken']").try(&.content)
+        if truncated && next_token && !next_token.empty?
+          continuation_token = next_token
+        else
+          break
+        end
+      end
+
+      objects.sort_by!(&.path)
+      ListResult.new(objects: objects, common_prefixes: prefixes.to_a.sort!)
     end
 
     # --- Low-level multipart primitives (used by `put` and `MultipartWriter`) ---
@@ -1020,7 +1156,8 @@ module ObjectStore
       parts : Array({Int32, String}),
       if_none_match : String? = nil,
       if_match : String? = nil,
-    ) : Nil
+      size : Int64 = 0_i64,
+    ) : ObjectMeta
       params = URI::Params.new
       params["uploadId"] = upload_id
       resource = "#{object_resource(path)}?#{params}"
@@ -1031,23 +1168,54 @@ module ObjectStore
       headers["If-None-Match"] = if_none_match if if_none_match
       headers["If-Match"] = if_match if if_match
 
-      execute_signed("POST", resource, headers: headers, body: xml_payload) do |resp|
-        body = read_body_string(resp)
-        if (if_none_match || if_match) && (resp.status_code == 412 || resp.status_code == 409 || (if_match && resp.status_code == 404))
-          raise PreconditionFailedError.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
-        end
-        unless resp.success?
-          raise Error.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} failed (#{resp.status_code}): #{body}")
-        end
-        # S3 may return HTTP 200 with an <Error> body on CompleteMultipartUpload
-        if body.includes?("<Error>")
-          doc = XML.parse(body)
-          if err = doc.xpath_node("//*[local-name()='Error']")
-            code = err.xpath_node("*[local-name()='Code']").try(&.content) || "InternalError"
-            msg = err.xpath_node("*[local-name()='Message']").try(&.content) || body
-            raise Error.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} error (#{code}): #{msg}")
+      attempt = 0
+      loop do
+        should_retry = false
+        meta = execute_signed("POST", resource, headers: headers, body: xml_payload) do |resp|
+          body = read_body_string(resp)
+          if (if_none_match || if_match) && (resp.status_code == 412 || resp.status_code == 409 || (if_match && resp.status_code == 404))
+            raise PreconditionFailedError.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} precondition failed (#{resp.status_code}): #{body}")
           end
+          unless resp.success?
+            raise Error.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} failed (#{resp.status_code}): #{body}")
+          end
+
+          etag : String? = nil
+          unless body.strip.empty?
+            doc = XML.parse(body)
+            # S3 may return HTTP 200 with an <Error> (or namespaced <ns:Error>) body
+            if err = doc.xpath_node("//*[local-name()='Error']")
+              code = err.xpath_node("*[local-name()='Code']").try(&.content) || "InternalError"
+              msg = err.xpath_node("*[local-name()='Message']").try(&.content) || body
+              if attempt < @max_retries && (code == "InternalError" || code == "SlowDown" || code == "ServiceUnavailable")
+                should_retry = true
+                next nil
+              end
+              raise Error.new("S3ObjectStore CompleteMultipartUpload #{path.inspect} error (#{code}): #{msg}")
+            end
+            etag = doc.xpath_node("//*[local-name()='ETag']").try(&.content)
+            etag = nil if etag && etag.empty?
+          end
+
+          etag ||= resp.headers["ETag"]?
+          last_mod = resp.headers["Last-Modified"]?.try { |lm| HTTP.parse_time(lm) rescue nil }
+          version = resp.headers["x-amz-version-id"]?
+          ObjectMeta.new(
+            path: path.lstrip('/'),
+            size: size,
+            last_modified: last_mod,
+            e_tag: etag,
+            version: version,
+          )
         end
+
+        if should_retry
+          sleep_backoff(attempt, nil)
+          attempt += 1
+          next
+        end
+
+        return meta.not_nil!
       end
     end
 
@@ -1066,26 +1234,70 @@ module ObjectStore
       end
     end
 
+    private def copy_object(from : String, to : String, if_none_match : String? = nil) : Nil
+      resource = object_resource(to)
+      encoded_src_key = S3ObjectStore.encode_s3_path(from.lstrip('/'))
+      headers = HTTP::Headers.new
+      headers["x-amz-copy-source"] = "/#{@encoded_bucket}/#{encoded_src_key}"
+      headers["If-None-Match"] = if_none_match if if_none_match
+      apply_sse_headers(headers)
+
+      execute_signed("PUT", resource, headers: headers) do |resp|
+        body = read_body_string(resp)
+        if if_none_match && (resp.status_code == 412 || resp.status_code == 409)
+          raise PreconditionFailedError.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} precondition failed (#{resp.status_code}): #{body}")
+        end
+        if resp.status_code == 404
+          raise NotFoundError.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} failed (404): #{body}")
+        end
+        unless resp.success?
+          raise Error.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} failed (#{resp.status_code}): #{body}")
+        end
+        if body.includes?("<Error") || body.includes?(":Error")
+          doc = XML.parse(body)
+          if err = doc.xpath_node("//*[local-name()='Error']")
+            code = err.xpath_node("*[local-name()='Code']").try(&.content) || "InternalError"
+            msg = err.xpath_node("*[local-name()='Message']").try(&.content) || body
+            case code
+            when "NoSuchKey", "NotFound"
+              raise NotFoundError.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} error (#{code}): #{msg}")
+            when "PreconditionFailed"
+              raise PreconditionFailedError.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} error (#{code}): #{msg}")
+            else
+              raise Error.new("S3ObjectStore COPY #{from.inspect} -> #{to.inspect} error (#{code}): #{msg}")
+            end
+          end
+        end
+        nil
+      end
+    end
+
     private def put_multipart(
       path : String,
       data : Bytes,
       if_none_match : String? = nil,
       if_match : String? = nil,
-    ) : Nil
+    ) : ObjectMeta
+      part_size = @multipart_part_size
+      data_size = data.size.to_i64
+      total_parts_i64 = (data_size + part_size - 1_i64) // part_size
+      if total_parts_i64 > 10_000_i64
+        raise Error.new("S3ObjectStore multipart upload exceeds maximum 10,000 parts (#{total_parts_i64})")
+      end
+      total_parts = total_parts_i64.to_i32
+
       upload_id = create_multipart_upload(path)
-      part_size = @multipart_part_size.to_i32
-      total_parts = (data.size + part_size - 1) // part_size
 
       begin
         if total_parts <= 1 || @multipart_concurrency <= 1
           parts = Array({Int32, String}).new(total_parts)
-          offset = 0
+          offset = 0_i64
           part_number = 1
-          while offset < data.size
-            len = Math.min(part_size, data.size - offset)
-            etag = upload_part(path, upload_id, part_number, data[offset, len])
+          while offset < data_size
+            len = Math.min(part_size, data_size - offset).to_i32
+            etag = upload_part(path, upload_id, part_number, data[offset.to_i32, len])
             parts << {part_number, etag}
-            offset += len
+            offset += len.to_i64
             part_number += 1
           end
         else
@@ -1105,9 +1317,9 @@ module ObjectStore
                     idx = next_idx.add(1)
                     break if idx >= total_parts
                     part_number = idx + 1
-                    offset = idx * part_size
-                    len = Math.min(part_size, data.size - offset)
-                    etags[idx] = upload_part(path, upload_id, part_number, data[offset, len])
+                    offset = idx.to_i64 * part_size
+                    len = Math.min(part_size, data_size - offset).to_i32
+                    etags[idx] = upload_part(path, upload_id, part_number, data[offset.to_i32, len])
                   end
                 rescue ex
                   cancelled.set(true)
@@ -1126,7 +1338,14 @@ module ObjectStore
           end
         end
 
-        complete_multipart_upload(path, upload_id, parts, if_none_match: if_none_match, if_match: if_match)
+        complete_multipart_upload(
+          path,
+          upload_id,
+          parts,
+          if_none_match: if_none_match,
+          if_match: if_match,
+          size: data_size,
+        )
       rescue ex
         abort_multipart_upload(path, upload_id) rescue nil
         raise ex
@@ -1145,21 +1364,11 @@ module ObjectStore
     private def object_resource(path : String) : String
       clean = path.lstrip('/')
       encoded_key = S3ObjectStore.encode_s3_path(clean)
-      if @path_style
-        encoded_bucket = S3ObjectStore.encode_s3_path(@bucket)
-        "#{@base_path}/#{encoded_bucket}/#{encoded_key}"
-      else
-        "#{@base_path}/#{encoded_key}"
-      end
+      "#{@object_prefix}#{encoded_key}"
     end
 
     private def bucket_resource : String
-      if @path_style
-        encoded_bucket = S3ObjectStore.encode_s3_path(@bucket)
-        "#{@base_path}/#{encoded_bucket}"
-      else
-        @base_path.empty? ? "/" : @base_path
-      end
+      @bucket_resource
     end
 
     private def sign_request(request : HTTP::Request) : Nil
@@ -1178,14 +1387,14 @@ module ObjectStore
     private def execute_signed(
       method : String,
       resource : String,
-      headers : HTTP::Headers = HTTP::Headers.new,
+      headers : HTTP::Headers? = nil,
       body : Bytes? = nil,
       &block : HTTP::Client::Response -> T
     ) : T forall T
       attempt = 0
 
       loop do
-        req_headers = headers.dup
+        req_headers = headers ? headers.dup : HTTP::Headers.new
         req_headers["Host"] = @host_header
         req_body = if b = body
                      req_headers["Content-Length"] = b.size.to_s
@@ -1270,54 +1479,33 @@ module ObjectStore
     end
 
     private def read_body_string(resp : HTTP::Client::Response) : String
-      if io = resp.body_io?
-        io.gets_to_end
-      else
-        ""
-      end
+      HttpTransport.read_body_string(resp)
     end
 
     private def read_body_bytes(resp : HTTP::Client::Response) : Bytes
-      if io = resp.body_io?
-        io.getb_to_end
-      else
-        Bytes.empty
-      end
+      HttpTransport.read_body_bytes(resp)
     end
 
     private def drain_response_body_quietly(resp : HTTP::Client::Response) : Bool
-      if io = resp.body_io?
-        io.skip_to_end
-      end
-      true
-    rescue
-      false
+      HttpTransport.drain_body_quietly(resp)
     end
 
     private def retriable_status?(status_code : Int32) : Bool
-      RETRIABLE_STATUS_CODES.includes?(status_code)
+      HttpTransport.retryable_status?(status_code)
     end
 
     private def parse_retry_after(header : String?) : Time::Span?
-      return nil unless header
-      if secs = header.strip.to_i64?
-        secs > 0 ? secs.seconds : nil
-      else
-        nil
-      end
+      HttpTransport.parse_retry_after(header, max_backoff_ms: DEFAULT_MAX_BACKOFF_MS)
     end
 
     private def sleep_backoff(attempt : Int32, retry_after : Time::Span?) : Nil
-      if ra = retry_after
-        sleep(ra)
-        return
-      end
-      return if @base_backoff_ms <= 0
-      exp_ms = @base_backoff_ms.to_i64 * (1_i64 << Math.min(attempt, 10))
-      capped_ms = Math.min(exp_ms, DEFAULT_MAX_BACKOFF_MS)
-      # Equal jitter in [0.5 * capped_ms, capped_ms]
-      jittered_ms = (capped_ms * 0.5 + Random.rand * capped_ms * 0.5).to_i64
-      sleep(jittered_ms.milliseconds) if jittered_ms > 0
+      return if retry_after.nil? && @base_backoff_ms <= 0
+      HttpTransport.sleep_backoff(
+        attempt,
+        base_backoff_ms: @base_backoff_ms.to_i64,
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+        retry_after: retry_after,
+      )
     end
 
     private def build_complete_multipart_xml(parts : Array({Int32, String})) : String
@@ -1336,6 +1524,7 @@ module ObjectStore
       String.build do |io|
         io << %(<?xml version="1.0" encoding="UTF-8"?>)
         io << %(<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">)
+        io << "<Quiet>true</Quiet>"
         keys.each do |key|
           io << "<Object><Key>"
           escape_xml(key.lstrip('/'), io)
@@ -1353,6 +1542,7 @@ module ObjectStore
         when '>'  then io << "&gt;"
         when '"'  then io << "&quot;"
         when '\'' then io << "&apos;"
+        when '\r' then io << "&#xD;"
         else           io << ch
         end
       end

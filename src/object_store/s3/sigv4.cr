@@ -3,6 +3,7 @@ require "http/request"
 require "http/headers"
 require "openssl/lib_crypto"
 require "sync"
+require "uri"
 
 lib LibCrypto
   struct S3SHA256Ctx
@@ -901,7 +902,6 @@ module ObjectStore
         EMPTY_PAYLOAD_SHA256
       when String
         return EMPTY_PAYLOAD_SHA256 if body.empty?
-        return "UNSIGNED-PAYLOAD" if body == "UNSIGNED-PAYLOAD"
         digest = uninitialized UInt8[32]
         LibCrypto.s3_sha256(body.to_unsafe, body.bytesize, digest.to_unsafe)
         String.new(64) do |buf|
@@ -909,9 +909,16 @@ module ObjectStore
           {64, 64}
         end
       when IO::Memory
-        slice = body.to_slice
+        raw = body.to_slice
+        pos = body.pos
+        slice = if pos <= 0
+                  raw
+                elsif pos >= raw.size
+                  Bytes.empty
+                else
+                  raw[pos..]
+                end
         return EMPTY_PAYLOAD_SHA256 if slice.empty?
-        return "UNSIGNED-PAYLOAD" if slice == "UNSIGNED-PAYLOAD".to_slice
         digest = uninitialized UInt8[32]
         LibCrypto.s3_sha256(slice.to_unsafe, slice.size, digest.to_unsafe)
         String.new(64) do |buf|

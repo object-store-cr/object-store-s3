@@ -1,3 +1,4 @@
+require "atomic"
 require "http/client"
 require "json"
 require "openssl"
@@ -72,11 +73,13 @@ module ObjectStore
     include CredentialsProvider
 
     def credentials : S3Credentials
+      credentials? || raise Error.new("EnvCredentialsProvider: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set")
+    end
+
+    def credentials? : S3Credentials?
       ak = ENV["AWS_ACCESS_KEY_ID"]?
       sk = ENV["AWS_SECRET_ACCESS_KEY"]?
-      if ak.nil? || ak.empty? || sk.nil? || sk.empty?
-        raise Error.new("EnvCredentialsProvider: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set")
-      end
+      return nil if ak.nil? || ak.empty? || sk.nil? || sk.empty?
       token = ENV["AWS_SESSION_TOKEN"]?
       token = nil if token && token.empty?
       S3Credentials.new(
@@ -93,29 +96,75 @@ module ObjectStore
     include CredentialsProvider
 
     getter refresh_buffer : Time::Span
-    getter refresh_count : Int64 = 0_i64
 
+    @refresh_count = Atomic(Int64).new(0_i64)
     @lock = Sync::RWLock.new
+    @refresh_mutex = Sync::Mutex.new
+    @refreshing = Atomic(Bool).new(false)
     @cached : S3Credentials?
 
     def initialize(@refresh_buffer : Time::Span = 5.minutes)
     end
 
+    def refresh_count : Int64
+      @refresh_count.get
+    end
+
     def credentials : S3Credentials
-      @lock.read do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      cached = @lock.read { @cached }
+      if cached && !cached.expired?(buffer: @refresh_buffer)
+        return cached
+      end
+
+      # If cached credentials are still valid (not hard-expired), perform a
+      # single-flight proactive refresh without holding @lock across network I/O.
+      # Concurrent readers continue serving the still-valid cached token while
+      # one refresh runs, and transient refresh errors fall back to the cached token.
+      if cached && !cached.expired?(buffer: 0.seconds)
+        unless @refreshing.compare_and_set(false, true)[1]
+          return cached
+        end
+        begin
+          return @refresh_mutex.synchronize do
+            current = @lock.read { @cached }
+            if current && !current.expired?(buffer: @refresh_buffer)
+              return current
+            end
+            begin
+              fresh = fetch_credentials
+              @lock.write { @cached = fresh }
+              @refresh_count.add(1_i64)
+              fresh
+            rescue ex
+              fallback = @lock.read { @cached } || cached
+              if !fallback.expired?(buffer: 0.seconds)
+                fallback
+              else
+                raise ex
+              end
+            end
+          end
+        ensure
+          @refreshing.set(false)
         end
       end
 
-      @lock.write do
-        if cached = @cached
-          return cached unless cached.expired?(buffer: @refresh_buffer)
+      # Hard-expired or uninitialized: block callers until fresh credentials arrive,
+      # still without holding @lock across network I/O.
+      @refresh_mutex.synchronize do
+        current = @lock.read { @cached }
+        if current && !current.expired?(buffer: @refresh_buffer)
+          return current
         end
-        fresh = fetch_credentials
-        @cached = fresh
-        @refresh_count += 1_i64
-        fresh
+        @refreshing.set(true)
+        begin
+          fresh = fetch_credentials
+          @lock.write { @cached = fresh }
+          @refresh_count.add(1_i64)
+          fresh
+        ensure
+          @refreshing.set(false)
+        end
       end
     end
 
@@ -217,6 +266,7 @@ module ObjectStore
         ak = parsed["AccessKeyId"]?.try(&.as_s) || raise Error.new("IMDSv2 response missing AccessKeyId")
         sk = parsed["SecretAccessKey"]?.try(&.as_s) || raise Error.new("IMDSv2 response missing SecretAccessKey")
         tok = parsed["Token"]?.try(&.as_s)
+        tok = nil if tok && tok.empty?
         exp_str = parsed["Expiration"]?.try(&.as_s)
         expires_at = exp_str ? Time.parse_rfc3339(exp_str) : nil
 
@@ -309,6 +359,7 @@ module ObjectStore
         ak = doc.xpath_node("//*[local-name()='Credentials']/*[local-name()='AccessKeyId']").try(&.content)
         sk = doc.xpath_node("//*[local-name()='Credentials']/*[local-name()='SecretAccessKey']").try(&.content)
         tok = doc.xpath_node("//*[local-name()='Credentials']/*[local-name()='SessionToken']").try(&.content)
+        tok = nil if tok && tok.empty?
         exp_str = doc.xpath_node("//*[local-name()='Credentials']/*[local-name()='Expiration']").try(&.content)
 
         if ak.nil? || ak.empty? || sk.nil? || sk.empty?
@@ -335,6 +386,8 @@ module ObjectStore
 
     getter providers : Array(CredentialsProvider)
 
+    @active_index = Atomic(Int32).new(-1)
+
     def initialize(@providers : Array(CredentialsProvider))
     end
 
@@ -355,14 +408,42 @@ module ObjectStore
     end
 
     def credentials : S3Credentials
+      active = @active_index.get(:acquire)
+      if active >= 0 && active < @providers.size
+        provider = @providers[active]
+        if provider.is_a?(EnvCredentialsProvider)
+          if creds = provider.credentials?
+            return creds
+          end
+        else
+          begin
+            return provider.credentials
+          rescue
+            # Fall through to probe all providers
+          end
+        end
+      end
+
       errors = [] of String
-      @providers.each do |provider|
+      @providers.each_with_index do |provider, idx|
+        if provider.is_a?(EnvCredentialsProvider)
+          if creds = provider.credentials?
+            @active_index.set(idx, :release)
+            return creds
+          else
+            errors << "#{provider.class.name}: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set"
+            next
+          end
+        end
         begin
-          return provider.credentials
+          creds = provider.credentials
+          @active_index.set(idx, :release)
+          return creds
         rescue ex
           errors << "#{provider.class.name}: #{ex.message}"
         end
       end
+      @active_index.set(-1, :release)
       raise Error.new("No credentials available from provider chain (#{errors.join("; ")})")
     end
   end

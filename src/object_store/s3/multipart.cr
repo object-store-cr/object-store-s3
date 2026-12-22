@@ -41,6 +41,7 @@ module ObjectStore
       concurrency : Int32? = nil,
     )
       raise ArgumentError.new("part_size must be positive, got #{@part_size}") if @part_size <= 0_i64
+      raise ArgumentError.new("part_size must be <= #{Int32::MAX}, got #{@part_size}") if @part_size > Int32::MAX.to_i64
       @concurrency = concurrency || @store.multipart_concurrency
       raise ArgumentError.new("concurrency must be positive, got #{@concurrency}") if @concurrency <= 0
       @buffer = IO::Memory.new
@@ -118,9 +119,14 @@ module ObjectStore
       end
 
       while remaining >= part_len
-        part_copy = Bytes.new(part_len)
-        slice[offset, part_len].copy_to(part_copy)
-        upload_part_bytes(part_copy)
+        chunk = if @concurrency == 1
+                  slice[offset, part_len]
+                else
+                  part_copy = Bytes.new(part_len)
+                  slice[offset, part_len].copy_to(part_copy)
+                  part_copy
+                end
+        upload_part_bytes(chunk)
         offset += part_len
         remaining -= part_len
       end
@@ -171,7 +177,7 @@ module ObjectStore
 
         uid = @upload_id.not_nil!
         ordered_parts = @mutex.synchronize { @parts.sort_by(&.[0]) }
-        @store.complete_multipart_upload(@path, uid, ordered_parts, if_none_match: @if_none_match)
+        @store.complete_multipart_upload(@path, uid, ordered_parts, if_none_match: @if_none_match, size: @bytes_written)
         reset_buffer
         @closed = true
       rescue ex
@@ -207,13 +213,22 @@ module ObjectStore
     end
 
     private def flush_buffered_chunk(chunk_len : Int32) : Nil
-      part_copy = Bytes.new(chunk_len)
-      @buffer.to_slice[@buf_pos, chunk_len].copy_to(part_copy)
-      @buf_pos += chunk_len
-      if @buf_pos >= @buffer.size
-        reset_buffer
+      if @concurrency == 1
+        part_slice = @buffer.to_slice[@buf_pos, chunk_len]
+        upload_part_bytes(part_slice)
+        @buf_pos += chunk_len
+        if @buf_pos >= @buffer.size
+          reset_buffer
+        end
+      else
+        part_copy = Bytes.new(chunk_len)
+        @buffer.to_slice[@buf_pos, chunk_len].copy_to(part_copy)
+        @buf_pos += chunk_len
+        if @buf_pos >= @buffer.size
+          reset_buffer
+        end
+        upload_part_bytes(part_copy)
       end
-      upload_part_bytes(part_copy)
     end
 
     private def upload_part_bytes(part_copy : Bytes) : Nil
@@ -221,8 +236,12 @@ module ObjectStore
         raise err
       end
 
-      uid = ensure_initiated
       part_number = @next_part_number
+      if part_number > 10_000
+        raise Error.new("S3 multipart upload exceeds maximum 10,000 parts")
+      end
+
+      uid = ensure_initiated
       @next_part_number += 1
 
       if slots = @slots
