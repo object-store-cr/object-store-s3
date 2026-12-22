@@ -2,6 +2,7 @@ require "atomic"
 require "http/request"
 require "http/headers"
 require "openssl/lib_crypto"
+require "sync"
 
 lib LibCrypto
   struct S3SHA256Ctx
@@ -171,7 +172,7 @@ module ObjectStore
 
     @@date_cache = Atomic(CachedDate?).new(nil)
     @@hot_key_cache = Atomic(CachedSigningKey?).new(nil)
-    @@key_cache_mutex = Mutex.new
+    @@key_cache_mutex = Sync::Mutex.new
     @@key_cache = [] of CachedSigningKey
 
     private struct StackSha256Writer

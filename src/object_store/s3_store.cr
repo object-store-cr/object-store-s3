@@ -2,7 +2,9 @@ require "base64"
 require "digest/md5"
 require "http/client"
 require "openssl"
+require "sync"
 require "uri"
+require "wait_group"
 require "xml"
 require "awscr-signer"
 require "object-store"
@@ -1091,37 +1093,33 @@ module ObjectStore
           etags = Array(String?).new(total_parts, nil)
           next_idx = Atomic(Int32).new(0)
           cancelled = Atomic(Bool).new(false)
-          done = Channel(Exception?).new(worker_count)
+          error_mutex = Sync::Mutex.new
+          first_error : Exception? = nil
 
-          worker_count.times do
-            spawn do
-              worker_err : Exception? = nil
-              begin
-                loop do
-                  break if cancelled.get
-                  idx = next_idx.add(1)
-                  break if idx >= total_parts
-                  part_number = idx + 1
-                  offset = idx * part_size
-                  len = Math.min(part_size, data.size - offset)
-                  etags[idx] = upload_part(path, upload_id, part_number, data[offset, len])
+          WaitGroup.wait do |wg|
+            worker_count.times do
+              wg.spawn do
+                begin
+                  loop do
+                    break if cancelled.get
+                    idx = next_idx.add(1)
+                    break if idx >= total_parts
+                    part_number = idx + 1
+                    offset = idx * part_size
+                    len = Math.min(part_size, data.size - offset)
+                    etags[idx] = upload_part(path, upload_id, part_number, data[offset, len])
+                  end
+                rescue ex
+                  cancelled.set(true)
+                  error_mutex.synchronize { first_error ||= ex }
                 end
-              rescue ex
-                cancelled.set(true)
-                worker_err = ex
-              ensure
-                done.send(worker_err)
               end
             end
           end
 
-          first_error : Exception? = nil
-          worker_count.times do
-            if err = done.receive
-              first_error ||= err
-            end
+          if err = first_error
+            raise err
           end
-          raise first_error if first_error
 
           parts = Array({Int32, String}).new(total_parts) do |idx|
             {idx + 1, etags[idx].not_nil!}

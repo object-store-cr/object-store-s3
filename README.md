@@ -1,6 +1,6 @@
 # object-store-s3
 
-S3-compatible `ObjectStore` driver for Crystal (AWS S3, Cloudflare R2, MinIO, and LocalStack)—built on [`object-store`](https://github.com/querious-cr/object-store).
+S3-compatible `ObjectStore` driver for Crystal (AWS S3, Cloudflare R2, MinIO, and LocalStack)—built on [`object-store`](https://github.com/object-store-cr/object-store).
 
 ## Features
 
@@ -16,7 +16,7 @@ Add this to your application's `shard.yml`:
 ```yaml
 dependencies:
   object-store-s3:
-    github: querious-cr/object-store-s3
+    github: object-store-cr/object-store-s3
     branch: main
 ```
 

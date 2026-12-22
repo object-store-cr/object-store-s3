@@ -1,6 +1,7 @@
 require "http/client"
 require "json"
 require "openssl"
+require "sync"
 require "uri"
 require "xml"
 require "object-store"
@@ -94,14 +95,20 @@ module ObjectStore
     getter refresh_buffer : Time::Span
     getter refresh_count : Int64 = 0_i64
 
-    @mutex = Mutex.new
+    @lock = Sync::RWLock.new
     @cached : S3Credentials?
 
     def initialize(@refresh_buffer : Time::Span = 5.minutes)
     end
 
     def credentials : S3Credentials
-      @mutex.synchronize do
+      @lock.read do
+        if cached = @cached
+          return cached unless cached.expired?(buffer: @refresh_buffer)
+        end
+      end
+
+      @lock.write do
         if cached = @cached
           return cached unless cached.expired?(buffer: @refresh_buffer)
         end
@@ -113,7 +120,7 @@ module ObjectStore
     end
 
     def invalidate : Nil
-      @mutex.synchronize { @cached = nil }
+      @lock.write { @cached = nil }
     end
 
     protected abstract def fetch_credentials : S3Credentials
