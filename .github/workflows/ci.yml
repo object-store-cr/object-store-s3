@@ -9,9 +9,53 @@ on:
 
 jobs:
   test:
-    uses: querious-cr/querious/.github/workflows/shard-ci.yml@main
-    with:
-      crystal_version: "1.22.3"
-      run_external_validation: true
-    secrets:
-      shards_token: ${{ secrets.SHARDS_TOKEN }}
+    name: "Test (${{ matrix.mode }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [standard, execution_context]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure git credentials for private object-store-cr shards
+        env:
+          SHARDS_TOKEN: ${{ secrets.SHARDS_TOKEN }}
+        run: |
+          TOKEN=$(printf '%s' "$SHARDS_TOKEN" | tr -d '\r\n')
+          if [ -n "$TOKEN" ]; then
+            AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
+            git config --global --unset-all http.https://github.com/.extraheader || true
+            git config --global http.https://github.com/object-store-cr/.extraheader "AUTHORIZATION: basic ${AUTH}"
+            git config --global url."https://github.com/object-store-cr/".insteadOf "git@github.com:object-store-cr/"
+            git config --global credential.helper ""
+          fi
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+
+      - name: Install Crystal 1.22.3
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: "1.22.3"
+
+      - name: Install shard dependencies
+        run: shards install
+
+      - name: Check Crystal code formatting
+        if: matrix.mode == 'standard'
+        run: crystal tool format --check src spec
+
+      - name: Run crystal spec (standard)
+        if: matrix.mode == 'standard'
+        run: crystal spec --verbose
+
+      - name: Run crystal spec (-Dexecution_context)
+        if: matrix.mode == 'execution_context'
+        run: crystal spec -Dexecution_context --verbose
