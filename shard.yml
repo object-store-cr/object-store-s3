@@ -1,11 +1,14 @@
 name: object-store-s3
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
 description: |
   S3-compatible ObjectStore driver (AWS S3, MinIO, Cloudflare R2) with SigV4 signing, Range reads, and streaming Multipart Upload.
+
+homepage: https://github.com/object-store-cr/object-store-s3
+repository: https://github.com/object-store-cr/object-store-s3
+documentation: https://object-store-cr.github.io/object-store-s3
 
 crystal: '>= 1.22.0'
 license: MIT
