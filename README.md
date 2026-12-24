@@ -17,7 +17,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   object-store-s3:
     github: object-store-cr/object-store-s3
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Requirements:** Crystal `>= 1.22.0` and OpenSSL (`libssl-dev` / `openssl`) for HTTPS/TLS and SHA-256/HMAC SigV4 signing.
