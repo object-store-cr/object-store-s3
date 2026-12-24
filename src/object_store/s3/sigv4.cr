@@ -5,7 +5,9 @@ require "openssl/lib_crypto"
 require "sync"
 require "uri"
 
+# :nodoc:
 lib LibCrypto
+  # :nodoc:
   struct S3SHA256Ctx
     h : UInt32[8]
     nl : UInt32
@@ -15,9 +17,13 @@ lib LibCrypto
     md_len : UInt32
   end
 
+  # :nodoc:
   fun s3_sha256_init = SHA256_Init(c : Void*) : Int32
+  # :nodoc:
   fun s3_sha256_update = SHA256_Update(c : Void*, data : Void*, len : LibC::SizeT) : Int32
+  # :nodoc:
   fun s3_sha256_final = SHA256_Final(md : UInt8*, c : Void*) : Int32
+  # :nodoc:
   fun s3_sha256 = SHA256(d : UInt8*, n : LibC::SizeT, md : UInt8*) : UInt8*
 end
 
@@ -33,8 +39,25 @@ module ObjectStore
   #   hashing for `IO::Memory` / `String` bodies.
   # - Zero-allocation stack-buffered canonical URI, query string, headers, and
   #   string-to-sign hashing directly into OpenSSL `SHA256_CTX`.
+  #
+  # ```
+  # req = HTTP::Request.new(
+  #   "GET",
+  #   "/my-bucket/hello.txt",
+  #   HTTP::Headers{"Host" => "s3.us-east-1.amazonaws.com"},
+  # )
+  # signer = ObjectStore::S3SigV4.new(
+  #   region: "us-east-1",
+  #   access_key: "AKIAIOSFODNN7EXAMPLE",
+  #   secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  # )
+  # signer.sign(req)
+  # req.headers["Authorization"] # => "AWS4-HMAC-SHA256 Credential=..."
+  # ```
   class S3SigV4
-    ALGORITHM            = "AWS4-HMAC-SHA256"
+    # SigV4 algorithm identifier (`"AWS4-HMAC-SHA256"`).
+    ALGORITHM = "AWS4-HMAC-SHA256"
+    # Precomputed lowercase hex SHA-256 digest of an empty request payload.
     EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
     private HEX_LOWER  = "0123456789abcdef".to_slice
@@ -560,12 +583,18 @@ module ObjectStore
       end
     end
 
+    # AWS SigV4 service name (defaults to `"s3"`).
     getter service : String
+    # AWS region used in the credential scope (e.g. `"us-east-1"` or `"auto"`).
     getter region : String
+    # AWS access key ID embedded in the `Authorization` header.
     getter access_key : String
+    # AWS secret access key used to derive the daily signing key.
     getter secret_key : String
+    # Optional STS session token sent via `X-Amz-Security-Token`.
     getter session_token : String?
 
+    # Creates a reusable SigV4 signer bound to fixed credentials and scope.
     def initialize(
       @region : String,
       @access_key : String,
@@ -575,7 +604,13 @@ module ObjectStore
     )
     end
 
-    # Signs `request` in-place with AWS SigV4 (`AWS4-HMAC-SHA256`) headers.
+    # Signs *request* in-place with AWS SigV4 (`AWS4-HMAC-SHA256`) headers
+    # (`Authorization`, `X-Amz-Date`, optional `X-Amz-Security-Token`, and
+    # `X-Amz-Content-Sha256` when *add_sha* is `true`) and returns *request*.
+    #
+    # Set *encode_path* to `false` (default) when `request.resource` is already
+    # RFC 3986 percent-encoded (matching S3 single-encoding rules). Pass *now*
+    # to override the signing timestamp (useful in deterministic tests).
     def sign(
       request : HTTP::Request,
       add_sha : Bool = true,
@@ -595,7 +630,30 @@ module ObjectStore
       )
     end
 
-    # Stateless class-level entry point sharing the daily signing-key & date caches.
+    # Stateless class-level entry point that signs *request* in-place while
+    # sharing the thread-safe daily signing-key and per-second UTC date caches.
+    #
+    # - *add_sha*: When `true` (default), computes and sets `X-Amz-Content-Sha256`
+    #   if not already present on `request.headers`.
+    # - *encode_path*: When `true`, RFC 3986 percent-encodes the canonical URI
+    #   path; keep `false` when the request path is already encoded.
+    # - *now*: Signing timestamp (defaults to `Time.utc`) unless `X-Amz-Date`
+    #   or `Date` is already set on `request.headers`.
+    #
+    # ```
+    # req = HTTP::Request.new(
+    #   "PUT",
+    #   "/my-bucket/key.txt",
+    #   HTTP::Headers{"Host" => "s3.us-east-1.amazonaws.com"},
+    #   body: "payload",
+    # )
+    # ObjectStore::S3SigV4.sign(
+    #   request: req,
+    #   region: "us-east-1",
+    #   access_key: "AKIAIOSFODNN7EXAMPLE",
+    #   secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    # )
+    # ```
     def self.sign(
       request : HTTP::Request,
       region : String,
@@ -755,6 +813,7 @@ module ObjectStore
       request
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.encode_hex_64(digest : StaticArray(UInt8, 32), dest : Pointer(UInt8)) : Nil
       hex_ptr = HEX_LOWER.to_unsafe
@@ -768,6 +827,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def self.hmac_sha256_raw(
       key_ptr : Pointer(UInt8),
       key_len : Int32,
@@ -957,6 +1017,7 @@ module ObjectStore
       -1
     end
 
+    # :nodoc:
     # Decodes a `application/x-www-form-urlencoded` query component (`+` -> space, `%XX` -> byte)
     # and re-encodes it with AWS SigV4 RFC 3986 percent-encoding (`%20` for space, uppercase hex)
     # directly into `dest`. Returns new write offset, or -1 if `dest` capacity is exceeded.
@@ -1008,6 +1069,7 @@ module ObjectStore
       w
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def self.compare_slices(a : Pointer(UInt8), a_len : Int32, b : Pointer(UInt8), b_len : Int32) : Int32
       min_len = a_len < b_len ? a_len : b_len
@@ -1020,6 +1082,7 @@ module ObjectStore
       a_len - b_len
     end
 
+    # :nodoc:
     protected def self.blacklisted_header?(name_ptr : Pointer(UInt8), name_len : Int32) : Bool
       # Binary search over sorted BLACKLIST_HEADERS (17 entries)
       lo = 0

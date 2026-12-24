@@ -6,16 +6,39 @@ module ObjectStore
   # (`CreateMultipartUpload` -> `UploadPart` -> `CompleteMultipartUpload`),
   # uploading parts concurrently up to `concurrency` fibers while preserving
   # exact part ordering and automatically aborting (`AbortMultipartUpload`) on error.
+  #
+  # Instances are typically obtained through `S3ObjectStore#open_write`,
+  # `S3ObjectStore#open_multipart_write`, or `S3ObjectStore#multipart_writer`.
+  #
+  # ```
+  # store.open_multipart_write(
+  #   "exports/archive.bin",
+  #   part_size: 8_i64 * 1024 * 1024,
+  #   concurrency: 4,
+  # ) do |writer|
+  #   writer.write(chunk_1)
+  #   writer.write(chunk_2)
+  # end
+  # ```
   class MultipartWriter < IO
+    # Default multipart part size (8 MiB).
     DEFAULT_PART_SIZE = 8_i64 * 1024 * 1024 # 8 MiB
 
+    # Target `S3ObjectStore` backing this upload.
     getter store : S3ObjectStore
+    # Destination object key within `store`.
     getter path : String
+    # Target byte size for each uploaded part (except the trailing final part).
     getter part_size : Int64
+    # MIME `Content-Type` sent on `CreateMultipartUpload` (or single-object `PUT`).
     getter content_type : String
+    # Maximum number of `UploadPart` requests allowed in flight concurrently.
     getter concurrency : Int32
+    # S3 multipart `UploadId`, populated lazily when the first part is initiated.
     getter upload_id : String?
+    # Total number of bytes accepted by `#write` so far.
     getter bytes_written : Int64 = 0_i64
+    # Returns `true` if this upload has been aborted.
     getter? aborted : Bool = false
 
     @buffer : IO::Memory
@@ -31,6 +54,31 @@ module ObjectStore
     @cancelled = Atomic(Bool).new(false)
     @first_error : Exception? = nil
 
+    # Creates a streaming `MultipartWriter` for *path* in *store*.
+    #
+    # - *part_size*: Size of each part in bytes (default `8 MiB`; must be `> 0`
+    #   and `<= Int32::MAX`). Note that S3 limits multipart uploads to 10,000 parts.
+    # - *content_type*: `Content-Type` header for the resulting object.
+    # - *single_put_threshold*: When set, payloads smaller than this threshold
+    #   are buffered and committed as a single `PUT` on `#close` instead of
+    #   initiating a multipart upload.
+    # - *if_none_match*: Optional `If-None-Match` precondition header (e.g. `"*"`
+    #   for atomic create-if-absent on completion).
+    # - *concurrency*: Maximum concurrent `UploadPart` fibers (defaults to
+    #   `store.multipart_concurrency`).
+    #
+    # Raises `ArgumentError` if *part_size* or *concurrency* is out of range.
+    #
+    # ```
+    # writer = ObjectStore::MultipartWriter.new(
+    #   store: store,
+    #   path: "logs/stream.bin",
+    #   part_size: 8_i64 * 1024 * 1024,
+    #   concurrency: 4,
+    # )
+    # writer.write(bytes)
+    # writer.close
+    # ```
     def initialize(
       @store : S3ObjectStore,
       @path : String,
@@ -53,26 +101,44 @@ module ObjectStore
       end
     end
 
+    # Returns the number of parts dispatched for upload so far.
     def parts_uploaded : Int32
       @next_part_number - 1
     end
 
+    # Returns the number of parts whose `UploadPart` RPC has completed.
     def parts_completed : Int32
       @mutex.synchronize { @parts.size }
     end
 
+    # Returns `true` after `#close` or `#abort` has been called.
     def closed? : Bool
       @closed
     end
 
+    # Returns the total number of bytes written so far (alias of `#bytes_written`).
     def pos : Int64
       @bytes_written
     end
 
+    # Always raises `IO::Error` because `MultipartWriter` is write-only.
     def read(slice : Bytes) : Int32
       raise IO::Error.new("MultipartWriter is write-only")
     end
 
+    # Appends *slice* to the upload stream, initiating the multipart upload and
+    # dispatching concurrent `UploadPart` requests whenever buffered data
+    # reaches `#part_size` (and exceeds `single_put_threshold`, if configured).
+    #
+    # On any upload error, the multipart upload is automatically aborted before
+    # re-raising the exception.
+    #
+    # ```
+    # writer = store.multipart_writer("data/output.bin")
+    # writer.write("hello ".to_slice)
+    # writer.write("world".to_slice)
+    # writer.close
+    # ```
     def write(slice : Bytes) : Nil
       check_open
       return if slice.empty?
@@ -139,6 +205,16 @@ module ObjectStore
       raise ex
     end
 
+    # Cancels any in-flight part uploads, waits for worker fibers to finish,
+    # and issues `AbortMultipartUpload` if an upload was initiated.
+    #
+    # Safe to call multiple times; subsequent calls are no-ops.
+    #
+    # ```
+    # writer = store.multipart_writer("tmp/cancelled.bin")
+    # writer.write(partial_chunk)
+    # writer.abort
+    # ```
     def abort : Nil
       return if @aborted
       @aborted = true
@@ -151,6 +227,13 @@ module ObjectStore
       end
     end
 
+    # Flushes any remaining buffered bytes, waits for all in-flight parts to
+    # finish, and commits the object via `CompleteMultipartUpload` (or a single
+    # `PUT` if no multipart upload was initiated and the payload is empty or
+    # below `single_put_threshold`).
+    #
+    # Safe to call multiple times; subsequent calls are no-ops. Automatically
+    # aborts the multipart upload if completion fails.
     def close : Nil
       return if @closed
       begin

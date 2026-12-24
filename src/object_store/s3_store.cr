@@ -14,34 +14,67 @@ require "./s3/sigv4"
 
 module ObjectStore
   # Production-ready AWS S3 / S3-compatible (MinIO, Cloudflare R2, LocalStack)
-  # `ObjectStore` implementation with:
-  # - Streaming `RangeReadIO` for `open_read` / `open_read_io` (never buffers whole objects)
-  # - Thread-safe `HTTP::Client` connection pooling with configurable timeouts & TLS
-  # - Exponential backoff + jitter retries on transient network errors & 408/429/5xx
-  # - Dynamic `CredentialsProvider` (static, env, IMDSv2, EKS IRSA/WebIdentity STS)
-  # - Automatic & streaming Multipart Upload with abort-on-failure
-  # - Atomic conditional writes (`put_if_absent` via `If-None-Match: *`)
-  # - Batch `delete_many` (`POST /?delete` XML up to 1000 keys/request with `Content-MD5`)
+  # `ObjectStore` implementation (also aliased as `ObjectStore::S3`).
+  #
+  # ### Capabilities
+  # - Streaming `RangeReadIO` for `#open_read` / `#open_read_io` (never buffers whole objects)
+  # - Thread-safe `S3ConnectionPool` (`HttpConnectionPool`) with configurable timeouts & TLS
+  # - Exponential backoff + jitter retries on transient network errors & `408`/`429`/`5xx`
+  # - Pluggable `CredentialsProvider` (static, env, EKS IRSA / STS WebIdentity, EC2 IMDSv2)
+  # - Automatic & streaming Multipart Upload (`MultipartWriter`) with abort-on-failure
+  # - Atomic conditional writes (`#put_if_absent`, `#put_opts` with `PutMode`)
+  # - Server-side copy (`#copy`, `#copy_if_not_exists`)
+  # - Batch `#delete_many` (`POST /?delete` XML up to 1,000 keys/request with `Content-MD5`)
   # - Server-Side Encryption (`AES256` / `aws:kms` + KMS key ID)
-  # - Proper AWS SigV4 RFC 3986 path segment percent-encoding (e.g. `year=2026/...`)
+  # - AWS SigV4 RFC 3986 path segment percent-encoding (e.g. `year=2026/...`)
+  #
+  # ```
+  # require "object-store-s3"
+  #
+  # store = ObjectStore::S3.new(
+  #   bucket: "analytics-lake",
+  #   region: "us-east-1",
+  #   path_style: false,
+  # )
+  # begin
+  #   store.put("demo/hello.txt", "hello world".to_slice)
+  #   puts String.new(store.get("demo/hello.txt"))
+  # ensure
+  #   store.close
+  # end
+  # ```
   class S3ObjectStore
     include ObjectStore
 
-    DEFAULT_CONNECT_TIMEOUT        = 10.seconds
-    DEFAULT_READ_TIMEOUT           = 60.seconds
-    DEFAULT_WRITE_TIMEOUT          = 60.seconds
-    DEFAULT_MAX_POOL_SIZE          =         32
-    DEFAULT_MAX_ACTIVE_CONNECTIONS =         64
-    DEFAULT_MAX_RETRIES            =          4
-    DEFAULT_BASE_BACKOFF_MS        =        100
-    DEFAULT_MAX_BACKOFF_MS         = 30_000_i64
-    DEFAULT_MULTIPART_THRESHOLD    = 16_i64 * 1024 * 1024 # 16 MiB
-    DEFAULT_MULTIPART_PART_SIZE    = 8_i64 * 1024 * 1024  # 8 MiB
-    DEFAULT_MULTIPART_CONCURRENCY  =    4
-    MAX_BATCH_DELETE_KEYS          = 1000
+    # Default TCP/TLS connection timeout (10 seconds).
+    DEFAULT_CONNECT_TIMEOUT = 10.seconds
+    # Default socket read timeout (60 seconds).
+    DEFAULT_READ_TIMEOUT = 60.seconds
+    # Default socket write timeout (60 seconds).
+    DEFAULT_WRITE_TIMEOUT = 60.seconds
+    # Default maximum idle keep-alive connections retained in `S3ConnectionPool`.
+    DEFAULT_MAX_POOL_SIZE = 32
+    # Default maximum simultaneous in-flight HTTP connections across fibers.
+    DEFAULT_MAX_ACTIVE_CONNECTIONS = 64
+    # Default maximum retry attempts after the initial request.
+    DEFAULT_MAX_RETRIES = 4
+    # Default base delay in milliseconds for exponential backoff with jitter.
+    DEFAULT_BASE_BACKOFF_MS = 100
+    # Maximum backoff delay in milliseconds (30 seconds), including `Retry-After` clamping.
+    DEFAULT_MAX_BACKOFF_MS = 30_000_i64
+    # Default payload threshold above which `put` and `open_write` use Multipart Upload (16 MiB).
+    DEFAULT_MULTIPART_THRESHOLD = 16_i64 * 1024 * 1024 # 16 MiB
+    # Default part size for Multipart Upload (8 MiB).
+    DEFAULT_MULTIPART_PART_SIZE = 8_i64 * 1024 * 1024 # 8 MiB
+    # Default number of concurrent `UploadPart` fibers.
+    DEFAULT_MULTIPART_CONCURRENCY = 4
+    # Maximum number of object keys per S3 `DeleteObjects` batch request.
+    MAX_BATCH_DELETE_KEYS = 1000
 
+    # HTTP status codes automatically retried with exponential backoff.
     RETRIABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
-    HEX_DIGITS             = "0123456789ABCDEF"
+    # :nodoc:
+    HEX_DIGITS = "0123456789ABCDEF"
 
     private UNRESERVED_OR_SLASH_TABLE = begin
       tbl = StaticArray(UInt8, 256).new(0_u8)
@@ -56,31 +89,52 @@ module ObjectStore
       tbl
     end
 
-    # Parsed page from an S3 `ListObjectsV2` XML response.
+    # Parsed page returned by `S3ObjectStore.parse_list_v2_xml` for an S3
+    # `ListObjectsV2` XML response.
     struct ListV2Result
+      # Object keys extracted from `<Key>` elements matching the requested prefix.
       getter keys : Array(String)
+      # Returns `true` when `<IsTruncated>` is `true` and more pages remain.
       getter? truncated : Bool
+      # Continuation token from `<NextContinuationToken>`, if present.
       getter next_continuation_token : String?
 
+      # Creates a parsed `ListObjectsV2` page result.
       def initialize(@keys : Array(String), @truncated : Bool, @next_continuation_token : String?)
       end
     end
 
+    # Target S3 bucket name.
     getter bucket : String
+    # AWS region used for endpoint selection and SigV4 signing (e.g. `"us-east-1"` or `"auto"`).
     getter region : String
+    # Optional custom S3-compatible endpoint URI (e.g. MinIO, LocalStack, Cloudflare R2).
     getter endpoint : String?
+    # Returns `true` for path-style URLs (`/<bucket>/<key>`) and `false` for virtual-hosted URLs.
     getter? path_style : Bool
+    # Active `CredentialsProvider` supplying SigV4 signing credentials.
     getter credentials_provider : CredentialsProvider
+    # Underlying HTTP/1.1 keep-alive connection pool.
     getter connection_pool : S3ConnectionPool
+    # Maximum retry attempts on transient errors and retriable status codes.
     getter max_retries : Int32
+    # Base exponential-backoff delay in milliseconds.
     getter base_backoff_ms : Int32
+    # Byte threshold at which uploads switch from single `PUT` to S3 Multipart Upload.
     getter multipart_threshold : Int64
+    # Byte size of each uploaded part in Multipart Upload.
     getter multipart_part_size : Int64
+    # Maximum concurrent `UploadPart` fibers for Multipart Upload.
     getter multipart_concurrency : Int32
+    # Optional Server-Side Encryption algorithm (`"AES256"` or `"aws:kms"`).
     getter sse_algorithm : String?
+    # Optional KMS key ID or ARN sent alongside `sse_algorithm: "aws:kms"`.
     getter sse_kms_key_id : String?
+    # Returns `true` if HTTPS/TLS is enabled for requests.
     getter? use_tls : Bool
+    # Block size (in bytes) fetched per `RangeReadIO` cache miss in `#open_read` / `#open_read_io`.
     getter range_chunk_size : Int32
+    # Maximum number of chunks cached in each `RangeReadIO` LRU cache.
     getter range_max_cached_chunks : Int32
 
     @base_uri : URI
@@ -93,6 +147,11 @@ module ObjectStore
     # AWS SigV4 RFC 3986 path encoding: percent-encodes every byte except
     # unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) and `/`.
     # Preserves `/` segment separators while encoding `=`, spaces, `+`, `%`, etc.
+    #
+    # ```
+    # ObjectStore::S3ObjectStore.encode_s3_path("year=2026/my file+1.parquet")
+    # # => "year%3D2026/my%20file%2B1.parquet"
+    # ```
     def self.encode_s3_path(path : String) : String
       len = path.bytesize
       return path if len == 0
@@ -130,9 +189,19 @@ module ObjectStore
     end
 
     # Fast streaming XML parser for S3 `ListObjectsV2` responses.
-    # Extracts `<Key>` entries (filtered by `prefix`), `<IsTruncated>`, and
+    # Extracts `<Key>` entries (filtered by *prefix*), `<IsTruncated>`, and
     # `<NextContinuationToken>` without allocating a libxml2 DOM tree, while
     # supporting namespaces, attributes, comments, CDATA, and full XML 1.0 entities.
+    #
+    # When *keys* is provided, matching keys are appended into it directly to
+    # avoid intermediate array allocations across paginated calls.
+    #
+    # ```
+    # xml = %(<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a/1.txt</Key></Contents></ListBucketResult>)
+    # result = ObjectStore::S3ObjectStore.parse_list_v2_xml(xml, prefix: "a/")
+    # result.keys       # => ["a/1.txt"]
+    # result.truncated? # => false
+    # ```
     def self.parse_list_v2_xml(
       xml_body : String,
       prefix : String = "",
@@ -439,6 +508,57 @@ module ObjectStore
       {text, pos}
     end
 
+    # Creates a new S3-compatible `ObjectStore` client for *bucket* in *region*.
+    #
+    # ### Credentials
+    # Resolved in order:
+    # 1. *credentials_provider*, if provided.
+    # 2. *access_key* + *secret_key* (with optional *session_token*), wrapped in
+    #    `StaticCredentialsProvider`. Raises `ArgumentError` if only one is passed.
+    # 3. `CredentialsProviderChain.default(region: region)` (`EnvCredentialsProvider`
+    #    -> `WebIdentityCredentialsProvider` -> `ImdsCredentialsProvider`).
+    #
+    # ### Addressing & TLS
+    # - *path_style*: Defaults to `true` (`/<bucket>/<key>`), ideal for MinIO,
+    #   LocalStack, and Cloudflare R2. Set `path_style: false` for virtual-hosted
+    #   AWS S3 URLs (`<bucket>.s3.<region>.amazonaws.com`).
+    # - *endpoint*: Custom S3-compatible endpoint URI (e.g. `"http://127.0.0.1:9000"`).
+    # - *use_tls*: Defaults to `true` for AWS S3 (`endpoint == nil`), or inferred
+    #   from *endpoint*'s URI scheme (`"http"` if omitted); pass `true`/`false` to override.
+    # - *tls_context*: Optional preconfigured `OpenSSL::SSL::Context::Client`.
+    # - *ca_certificates_path*: Path to a PEM CA bundle file or OpenSSL CA directory.
+    #
+    # ### Retries, Pooling, Multipart & SSE
+    # - *connect_timeout*, *read_timeout*, *write_timeout*: Socket timeouts.
+    # - *max_pool_size*, *max_active_connections*: `S3ConnectionPool` sizing.
+    # - *max_retries*, *base_backoff_ms*: Exponential backoff with jitter (capped at
+    #   `DEFAULT_MAX_BACKOFF_MS`).
+    # - *multipart_threshold*, *multipart_part_size*, *multipart_concurrency*:
+    #   Multipart upload settings for `#put`, `#put_if_absent`, `#put_opts`, and
+    #   `#open_write`.
+    # - *sse_algorithm*, *sse_kms_key_id*: Server-Side Encryption headers (`AES256`
+    #   or `aws:kms`).
+    # - *range_chunk_size*, *range_max_cached_chunks*: Default `RangeReadIO` block
+    #   size and LRU cache capacity for `#open_read` / `#open_read_io`.
+    #
+    # ```
+    # # AWS S3 with default credential chain and virtual-hosted URLs
+    # aws = ObjectStore::S3.new(
+    #   bucket: "analytics-lake",
+    #   region: "us-east-1",
+    #   path_style: false,
+    #   sse_algorithm: "AES256",
+    # )
+    #
+    # # Local MinIO with explicit keys (path_style defaults to true)
+    # minio = ObjectStore::S3.new(
+    #   bucket: "dev-bucket",
+    #   region: "us-east-1",
+    #   access_key: "minioadmin",
+    #   secret_key: "minioadmin",
+    #   endpoint: "http://127.0.0.1:9000",
+    # )
+    # ```
     def initialize(
       @bucket : String,
       @region : String,
@@ -547,11 +667,22 @@ module ObjectStore
       )
     end
 
+    # Closes the underlying `S3ConnectionPool`, releasing all idle keep-alive
+    # HTTP connections.
     def close : Nil
       @connection_pool.close
     end
 
-    # Streaming seekable `IO` backed by `RangeReadIO` (never downloads whole object).
+    # Yields a streaming, seekable `RangeReadIO` for *path* and ensures it is
+    # closed when the block returns. Never downloads or buffers the full object.
+    #
+    # ```
+    # store.open_read("data/table.parquet") do |io|
+    #   io.seek(-8, IO::Seek::End)
+    #   magic = Bytes.new(8)
+    #   io.read_fully(magic)
+    # end
+    # ```
     def open_read(path : String, &)
       io = open_read_io(path)
       begin
@@ -561,6 +692,9 @@ module ObjectStore
       end
     end
 
+    # Opens and returns a seekable `RangeReadIO` for *path* configured with
+    # `#range_chunk_size` and `#range_max_cached_chunks`. The caller is
+    # responsible for calling `#close` on the returned `IO`.
     def open_read_io(path : String) : IO
       RangeReadIO.new(
         self,
@@ -570,8 +704,19 @@ module ObjectStore
       )
     end
 
-    # Streaming write that performs a single PUT for small payloads and
-    # seamlessly spills to Multipart Upload once `@multipart_threshold` is reached.
+    # Yields a streaming `MultipartWriter` for *path* that performs a single
+    # `PUT` for payloads smaller than `#multipart_threshold` and seamlessly
+    # spills to concurrent S3 Multipart Upload once `#multipart_threshold` is
+    # reached.
+    #
+    # Commits on normal block exit and automatically calls `AbortMultipartUpload`
+    # if an exception is raised.
+    #
+    # ```
+    # store.open_write("logs/2026-01-01.ndjson") do |io|
+    #   io << %({"event":"started"}\n)
+    # end
+    # ```
     def open_write(path : String, &) : Nil
       writer = MultipartWriter.new(
         store: self,
@@ -593,7 +738,26 @@ module ObjectStore
       end
     end
 
-    # Opens an explicit streaming `MultipartWriter` for `path`.
+    # Opens and returns an explicit streaming `MultipartWriter` for *path*.
+    #
+    # Unlike `#open_write`, writes are always committed via S3 Multipart Upload
+    # (unless zero bytes are written before `#close`). Caller must call
+    # `MultipartWriter#close` to complete or `MultipartWriter#abort` to cancel.
+    #
+    # ```
+    # writer = store.multipart_writer(
+    #   "exports/dump.bin",
+    #   part_size: 8_i64 * 1024 * 1024,
+    #   content_type: "application/octet-stream",
+    # )
+    # begin
+    #   writer.write(payload)
+    #   writer.close
+    # rescue ex
+    #   writer.abort
+    #   raise ex
+    # end
+    # ```
     def multipart_writer(
       path : String,
       part_size : Int64 = @multipart_part_size,
@@ -611,7 +775,18 @@ module ObjectStore
       )
     end
 
-    # Block form of `multipart_writer`: completes on normal exit, aborts on exception.
+    # Block form of `#multipart_writer`: yields a `MultipartWriter`, completes
+    # the upload on normal exit, and aborts it if an exception is raised.
+    #
+    # ```
+    # store.open_multipart_write(
+    #   "exports/archive.tar.gz",
+    #   content_type: "application/gzip",
+    #   if_none_match: "*",
+    # ) do |writer|
+    #   File.open("archive.tar.gz", "r") { |f| IO.copy(f, writer) }
+    # end
+    # ```
     def open_multipart_write(
       path : String,
       part_size : Int64 = @multipart_part_size,
@@ -640,6 +815,15 @@ module ObjectStore
       end
     end
 
+    # Downloads and returns the full contents of the object at *path*.
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404 or `ObjectStore::Error`
+    # on other non-success responses.
+    #
+    # ```
+    # bytes = store.get("demo/hello.txt")
+    # puts String.new(bytes)
+    # ```
     def get(path : String) : Bytes
       resource = object_resource(path)
       execute_signed("GET", resource) do |resp|
@@ -654,8 +838,14 @@ module ObjectStore
       end
     end
 
-    # Single-RPC conditional GET: returns object bytes if found, or `nil` on
+    # Single-RPC conditional `GET`: returns object bytes if found, or `nil` on
     # HTTP 404 without issuing a preceding `HEAD` round-trip.
+    #
+    # ```
+    # if data = store.get_if_exists("optional/config.json")
+    #   puts String.new(data)
+    # end
+    # ```
     def get_if_exists(path : String) : Bytes?
       resource = object_resource(path)
       execute_signed("GET", resource) do |resp|
@@ -671,8 +861,17 @@ module ObjectStore
       end
     end
 
-    # Single-RPC conditional GET supporting `if_match` (`PreconditionFailedError`
-    # on HTTP 412) and `if_none_match` (`NotModifiedError` on HTTP 304).
+    # Single-RPC conditional `GET` supporting `GetOptions#if_match` (raises
+    # `PreconditionFailedError` on HTTP 412) and `GetOptions#if_none_match`
+    # (raises `NotModifiedError` on HTTP 304). Raises `NotFoundError` on HTTP 404.
+    #
+    # ```
+    # meta = store.head("state/checkpoint.json")
+    # bytes = store.get_opts(
+    #   "state/checkpoint.json",
+    #   ObjectStore::GetOptions.new(if_match: meta.e_tag),
+    # )
+    # ```
     def get_opts(path : String, options : GetOptions) : Bytes
       resource = object_resource(path)
       headers : HTTP::Headers? = nil
@@ -709,6 +908,16 @@ module ObjectStore
       end
     end
 
+    # Reads up to *length* bytes starting at *offset* using an HTTP `Range`
+    # request (`Range: bytes=<start>-<end>`).
+    #
+    # Returns `Bytes.empty` if *length* `<= 0` or the offset is past EOF (HTTP 416).
+    # Raises `ObjectStore::NotFoundError` on HTTP 404.
+    #
+    # ```
+    # header = store.get_range("data/file.parquet", offset: 0_i64, length: 4_i64)
+    # String.new(header) # => "PAR1"
+    # ```
     def get_range(path : String, offset : Int64, length : Int64) : Bytes
       return Bytes.empty if length <= 0_i64
       start = offset < 0_i64 ? 0_i64 : offset
@@ -751,6 +960,15 @@ module ObjectStore
       end
     end
 
+    # Fetches object metadata (`ObjectMeta`: `path`, `size`, `last_modified`,
+    # `e_tag`, `version`) via HTTP `HEAD`.
+    #
+    # Raises `ObjectStore::NotFoundError` on HTTP 404.
+    #
+    # ```
+    # meta = store.head("demo/hello.txt")
+    # puts "#{meta.size} bytes (ETag: #{meta.e_tag})"
+    # ```
     def head(path : String) : ObjectMeta
       resource = object_resource(path)
       execute_signed("HEAD", resource) do |resp|
@@ -778,10 +996,17 @@ module ObjectStore
       end
     end
 
+    # Returns the object's byte size via `#head`, raising `NotFoundError` if absent.
     def head_size(path : String) : Int64
       head(path).size
     end
 
+    # Writes *data* to *path*, automatically using concurrent S3 Multipart Upload
+    # when `data.size >= multipart_threshold`, or a single `PUT` otherwise.
+    #
+    # ```
+    # store.put("demo/hello.txt", "hello world".to_slice)
+    # ```
     def put(path : String, data : Bytes) : Nil
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         put_multipart(path, data)
@@ -790,8 +1015,16 @@ module ObjectStore
       end
     end
 
-    # Conditional atomic PUT using `If-None-Match: *`.
-    # Returns `true` if the object was created, `false` on HTTP 412 / 409.
+    # Conditional atomic `PUT` using `If-None-Match: *`.
+    #
+    # Returns `true` if the object was created, or `false` if an object already
+    # exists at *path* (HTTP 412 / 409). Automatically uses Multipart Upload
+    # with `If-None-Match: *` on `CompleteMultipartUpload` for payloads at or
+    # above `#multipart_threshold`.
+    #
+    # ```
+    # created = store.put_if_absent("locks/job-1.lock", "owner-a".to_slice)
+    # ```
     def put_if_absent(path : String, data : Bytes) : Bool
       if data.size.to_i64 >= @multipart_threshold && data.size > 0
         begin
@@ -806,7 +1039,19 @@ module ObjectStore
     end
 
     # Conditional write supporting `PutMode::Overwrite`, `PutMode::Create`
-    # (`If-None-Match: *`), and `PutMode.update(e_tag)` (`If-Match: <etag>`).
+    # (`If-None-Match: *`), and `PutMode.update(e_tag)` (`If-Match: <etag>`),
+    # returning the written object's `ObjectMeta`.
+    #
+    # Raises `ObjectStore::PreconditionFailedError` if the precondition is not met.
+    #
+    # ```
+    # meta = store.put_opts("state/v1.json", "{}".to_slice, mode: ObjectStore::PutMode::Create)
+    # updated = store.put_opts(
+    #   "state/v1.json",
+    #   %({"rev":2}).to_slice,
+    #   mode: ObjectStore::PutMode.update(meta.e_tag.not_nil!),
+    # )
+    # ```
     def put_opts(path : String, data : Bytes, mode : PutMode = PutMode::Overwrite) : ObjectMeta
       case mode.kind
       when .overwrite?
@@ -833,6 +1078,8 @@ module ObjectStore
       end
     end
 
+    # Returns `true` if the object at *path* exists (HTTP `HEAD` returns 2xx),
+    # or `false` on HTTP 404.
     def exists?(path : String) : Bool
       resource = object_resource(path)
       execute_signed("HEAD", resource) do |resp|
@@ -846,17 +1093,26 @@ module ObjectStore
       end
     end
 
-    # Server-side S3 CopyObject (`PUT` with `x-amz-copy-source`).
+    # Server-side S3 `CopyObject` (`PUT` with `x-amz-copy-source`) within the
+    # same bucket, overwriting *to* if it already exists.
+    #
+    # Raises `ObjectStore::NotFoundError` if *from* does not exist.
+    #
+    # ```
+    # store.copy("staging/batch.parquet", "prod/batch.parquet")
+    # ```
     def copy(from : String, to : String) : Nil
       copy_object(from, to, if_none_match: nil)
     end
 
-    # Server-side conditional S3 CopyObject (`PUT` with `x-amz-copy-source` and
-    # `If-None-Match: *`), raising `PreconditionFailedError` if `to` exists.
+    # Server-side conditional S3 `CopyObject` (`PUT` with `x-amz-copy-source`
+    # and `If-None-Match: *`), raising `PreconditionFailedError` if *to* exists
+    # or `NotFoundError` if *from* does not exist.
     def copy_if_not_exists(from : String, to : String) : Nil
       copy_object(from, to, if_none_match: "*")
     end
 
+    # Deletes the object at *path* (idempotent: HTTP 404 is treated as success).
     def delete(path : String) : Nil
       resource = object_resource(path)
       execute_signed("DELETE", resource) do |resp|
@@ -869,8 +1125,13 @@ module ObjectStore
       end
     end
 
-    # S3 batch `DeleteObjects` (`POST /<bucket>?delete`), chunking up to 1000
-    # keys per request with `Content-MD5` integrity header.
+    # S3 batch `DeleteObjects` (`POST /<bucket>?delete`), chunking up to
+    # `MAX_BATCH_DELETE_KEYS` (1,000) keys per request with a `Content-MD5`
+    # integrity header. Returns the total count of deleted objects.
+    #
+    # ```
+    # deleted = store.delete_many(["tmp/a.txt", "tmp/b.txt"])
+    # ```
     def delete_many(paths : Array(String)) : Int32
       return 0 if paths.empty?
 
@@ -914,6 +1175,15 @@ module ObjectStore
       total_deleted
     end
 
+    # Lists all object keys under *prefix* using paginated S3 `ListObjectsV2`
+    # requests, returning the keys sorted lexicographically.
+    #
+    # Pass *max_keys* (must be positive) to control the per-page `max-keys`
+    # query parameter across continuation pages.
+    #
+    # ```
+    # keys = store.list("warehouse/2026/")
+    # ```
     def list(prefix : String = "", max_keys : Int32? = nil) : Array(String)
       if mk = max_keys
         raise ArgumentError.new("max_keys must be positive") if mk <= 0
@@ -958,6 +1228,12 @@ module ObjectStore
     # Native S3 `ListObjectsV2` with `delimiter=/`, returning immediate child
     # `ObjectMeta` entries and common `/`-delimited directory prefixes without
     # issuing per-object `HEAD` RPCs.
+    #
+    # ```
+    # res = store.list_with_delimiter("warehouse/")
+    # res.common_prefixes # => ["warehouse/2025/", "warehouse/2026/"]
+    # res.objects.map(&.path)
+    # ```
     def list_with_delimiter(prefix : String = "") : ListResult
       clean_prefix = prefix.lstrip('/')
       objects = [] of ObjectMeta
@@ -1021,6 +1297,7 @@ module ObjectStore
 
     # --- Low-level multipart primitives (used by `put` and `MultipartWriter`) ---
 
+    # :nodoc:
     protected def put_single_object(
       path : String,
       data : Bytes,
@@ -1038,6 +1315,7 @@ module ObjectStore
       nil
     end
 
+    # :nodoc:
     protected def put_single_object_meta(
       path : String,
       data : Bytes,
@@ -1075,6 +1353,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def put_single_object_conditional(
       path : String,
       data : Bytes,
@@ -1100,6 +1379,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def create_multipart_upload(
       path : String,
       content_type : String = "application/octet-stream",
@@ -1125,6 +1405,7 @@ module ObjectStore
       upload_id
     end
 
+    # :nodoc:
     protected def upload_part(
       path : String,
       upload_id : String,
@@ -1150,6 +1431,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def complete_multipart_upload(
       path : String,
       upload_id : String,
@@ -1219,6 +1501,7 @@ module ObjectStore
       end
     end
 
+    # :nodoc:
     protected def abort_multipart_upload(path : String, upload_id : String) : Nil
       params = URI::Params.new
       params["uploadId"] = upload_id
@@ -1549,5 +1832,10 @@ module ObjectStore
     end
   end
 
+  # Concise alias for `S3ObjectStore`.
+  #
+  # ```
+  # store = ObjectStore::S3.new(bucket: "my-bucket", region: "us-east-1")
+  # ```
   alias S3 = S3ObjectStore
 end

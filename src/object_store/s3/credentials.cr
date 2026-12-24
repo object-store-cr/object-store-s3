@@ -8,13 +8,29 @@ require "xml"
 require "object-store"
 
 module ObjectStore
-  # Immutable AWS credentials snapshot with optional session token & expiration.
+  # Immutable AWS credentials snapshot with optional STS session token and
+  # expiration timestamp.
+  #
+  # ```
+  # creds = ObjectStore::S3Credentials.new(
+  #   access_key_id: "AKIAIOSFODNN7EXAMPLE",
+  #   secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  #   session_token: "AQoDYXdzEJr...",
+  #   expires_at: Time.utc + 1.hour,
+  # )
+  # creds.expired? # => false
+  # ```
   struct S3Credentials
+    # AWS access key ID (e.g. `AKIA...` or temporary `ASIA...`).
     getter access_key_id : String
+    # AWS secret access key.
     getter secret_access_key : String
+    # Optional AWS STS session token for temporary credentials.
     getter session_token : String?
+    # Optional UTC expiration timestamp for temporary credentials.
     getter expires_at : Time?
 
+    # Creates an immutable `S3Credentials` snapshot.
     def initialize(
       @access_key_id : String,
       @secret_access_key : String,
@@ -23,8 +39,10 @@ module ObjectStore
     )
     end
 
-    # Returns `true` if the credentials have an expiration timestamp and are
-    # within `buffer` of expiring (or already expired).
+    # Returns `true` if the credentials have an `#expires_at` timestamp and are
+    # within *buffer* of expiring (or already expired) relative to *now*.
+    #
+    # Always returns `false` for non-expiring credentials (`expires_at == nil`).
     def expired?(buffer : Time::Span = 60.seconds, now : Time = Time.utc) : Bool
       if exp = @expires_at
         now + buffer >= exp
@@ -34,16 +52,45 @@ module ObjectStore
     end
   end
 
-  # Interface for pluggable AWS credential providers (static, env, IMDSv2,
-  # EKS IRSA / STS WebIdentity, custom brokers).
+  # Interface for pluggable AWS credential providers (static keys, environment
+  # variables, EC2 IMDSv2, EKS IRSA / STS WebIdentity, or custom brokers).
+  #
+  # Implementations must be thread-safe because `S3ObjectStore` calls
+  # `#credentials` on every signed request, potentially from multiple fibers
+  # concurrently.
+  #
+  # ```
+  # class MyProvider
+  #   include ObjectStore::CredentialsProvider
+  #
+  #   def credentials : ObjectStore::S3Credentials
+  #     ObjectStore::S3Credentials.new("AKIA...", "secret...")
+  #   end
+  # end
+  # ```
   module CredentialsProvider
+    # Returns a valid `S3Credentials` snapshot, refreshing or raising
+    # `ObjectStore::Error` if credentials cannot be obtained.
     abstract def credentials : S3Credentials
   end
 
-  # Static long-lived or pre-fetched AWS credentials.
+  # Static long-lived or pre-fetched AWS credentials provider.
+  #
+  # ```
+  # provider = ObjectStore::StaticCredentialsProvider.new(
+  #   access_key_id: "AKIAIOSFODNN7EXAMPLE",
+  #   secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  # )
+  # store = ObjectStore::S3.new(
+  #   bucket: "my-bucket",
+  #   region: "us-east-1",
+  #   credentials_provider: provider,
+  # )
+  # ```
   class StaticCredentialsProvider
     include CredentialsProvider
 
+    # Creates a provider from individual credential components.
     def initialize(
       access_key_id : String,
       secret_access_key : String,
@@ -58,9 +105,11 @@ module ObjectStore
       )
     end
 
+    # Creates a provider wrapping an existing `S3Credentials` value.
     def initialize(@credentials : S3Credentials)
     end
 
+    # Returns the configured static `S3Credentials`.
     def credentials : S3Credentials
       @credentials
     end
@@ -69,13 +118,24 @@ module ObjectStore
   # Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional
   # `AWS_SESSION_TOKEN` from process environment variables on demand so
   # runtime env rotations are observed immediately.
+  #
+  # ```
+  # provider = ObjectStore::EnvCredentialsProvider.new
+  # if creds = provider.credentials?
+  #   puts creds.access_key_id
+  # end
+  # ```
   class EnvCredentialsProvider
     include CredentialsProvider
 
+    # Returns credentials from the environment, or raises `ObjectStore::Error`
+    # if `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` is missing or empty.
     def credentials : S3Credentials
       credentials? || raise Error.new("EnvCredentialsProvider: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set")
     end
 
+    # Returns credentials from the environment, or `nil` if either
+    # `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` is unset or empty.
     def credentials? : S3Credentials?
       ak = ENV["AWS_ACCESS_KEY_ID"]?
       sk = ENV["AWS_SECRET_ACCESS_KEY"]?
@@ -92,9 +152,17 @@ module ObjectStore
 
   # Thread-safe caching base class that automatically refreshes temporary
   # credentials before they expire.
+  #
+  # Subclasses only need to implement `#fetch_credentials`. Cached credentials
+  # are served under a read-write lock; when within `#refresh_buffer` of
+  # expiration, a single fiber proactively refreshes while concurrent callers
+  # continue using the still-valid cached credentials (falling back to them if
+  # the proactive refresh encounters a transient error).
   abstract class RefreshingCredentialsProvider
     include CredentialsProvider
 
+    # Lead time before `S3Credentials#expires_at` at which a proactive refresh
+    # is triggered (default `5.minutes`).
     getter refresh_buffer : Time::Span
 
     @refresh_count = Atomic(Int64).new(0_i64)
@@ -103,13 +171,19 @@ module ObjectStore
     @refreshing = Atomic(Bool).new(false)
     @cached : S3Credentials?
 
+    # Initializes the caching provider with the given proactive *refresh_buffer*.
     def initialize(@refresh_buffer : Time::Span = 5.minutes)
     end
 
+    # Returns the total number of successful `#fetch_credentials` refreshes
+    # performed by this provider instance.
     def refresh_count : Int64
       @refresh_count.get
     end
 
+    # Returns cached credentials if valid, proactively refreshing in single-flight
+    # mode when within `#refresh_buffer` of expiration, or blocking until fresh
+    # credentials arrive when uninitialized or hard-expired.
     def credentials : S3Credentials
       cached = @lock.read { @cached }
       if cached && !cached.expired?(buffer: @refresh_buffer)
@@ -168,17 +242,37 @@ module ObjectStore
       end
     end
 
+    # Clears the cached credentials so the next `#credentials` call forces a
+    # fresh `#fetch_credentials` invocation.
     def invalidate : Nil
       @lock.write { @cached = nil }
     end
 
+    # Fetches a fresh `S3Credentials` snapshot from the underlying source.
     protected abstract def fetch_credentials : S3Credentials
   end
 
   # Custom callback-backed refreshing credentials provider.
+  #
+  # Useful for integrating external secret managers (e.g., HashiCorp Vault) or
+  # custom STS brokers while inheriting thread-safe caching and proactive
+  # expiration refresh from `RefreshingCredentialsProvider`.
+  #
+  # ```
+  # provider = ObjectStore::ProcCredentialsProvider.new(refresh_buffer: 2.minutes) do
+  #   ObjectStore::S3Credentials.new(
+  #     access_key_id: "ASIA...",
+  #     secret_access_key: "secret...",
+  #     session_token: "token...",
+  #     expires_at: Time.utc + 1.hour,
+  #   )
+  # end
+  # ```
   class ProcCredentialsProvider < RefreshingCredentialsProvider
     @fetcher : Proc(S3Credentials)
 
+    # Creates a callback-backed provider invoking *block* whenever cached
+    # credentials need to be populated or refreshed.
     def initialize(refresh_buffer : Time::Span = 5.minutes, &block : -> S3Credentials)
       super(refresh_buffer)
       @fetcher = block
@@ -193,17 +287,36 @@ module ObjectStore
   #
   # Performs the 3-step IMDSv2 flow:
   # 1. `PUT /latest/api/token` with `X-aws-ec2-metadata-token-ttl-seconds`
-  # 2. `GET /latest/meta-data/iam/security-credentials/` (unless `role_name` given)
+  # 2. `GET /latest/meta-data/iam/security-credentials/` (unless `#role_name` is given)
   # 3. `GET /latest/meta-data/iam/security-credentials/<role>`
+  #
+  # ```
+  # provider = ObjectStore::ImdsCredentialsProvider.new(
+  #   role_name: "app-worker-role",
+  #   timeout: 2.seconds,
+  # )
+  # store = ObjectStore::S3.new(
+  #   bucket: "my-bucket",
+  #   region: "us-east-1",
+  #   credentials_provider: provider,
+  # )
+  # ```
   class ImdsCredentialsProvider < RefreshingCredentialsProvider
-    DEFAULT_ENDPOINT  = "http://169.254.169.254"
+    # Default EC2 link-local metadata endpoint (`http://169.254.169.254`).
+    DEFAULT_ENDPOINT = "http://169.254.169.254"
+    # Default IMDSv2 session token TTL in seconds (6 hours).
     DEFAULT_TOKEN_TTL = 21_600
 
+    # Base IMDS HTTP endpoint URL.
     getter endpoint : String
+    # Optional explicit IAM instance-profile role name (discovered automatically if `nil`).
     getter role_name : String?
+    # Requested IMDSv2 session token TTL in seconds.
     getter token_ttl : Int32
+    # Connect/read/write timeout applied to IMDS HTTP calls.
     getter timeout : Time::Span
 
+    # Creates an EC2 IMDSv2 credentials provider.
     def initialize(
       @endpoint : String = DEFAULT_ENDPOINT,
       @role_name : String? = nil,
@@ -284,19 +397,35 @@ module ObjectStore
 
   # AWS EKS IRSA / STS `AssumeRoleWithWebIdentity` credentials provider.
   #
-  # Re-reads `AWS_WEB_IDENTITY_TOKEN_FILE` on every refresh to seamlessly pick
-  # up Kubernetes projected service account token rotations.
+  # Re-reads `#token_file` (`AWS_WEB_IDENTITY_TOKEN_FILE`) on every refresh to
+  # seamlessly pick up Kubernetes projected service account token rotations.
+  #
+  # ```
+  # provider = ObjectStore::WebIdentityCredentialsProvider.new(
+  #   role_arn: ENV["AWS_ROLE_ARN"],
+  #   token_file: ENV["AWS_WEB_IDENTITY_TOKEN_FILE"],
+  #   region: "us-east-1",
+  # )
+  # ```
   class WebIdentityCredentialsProvider < RefreshingCredentialsProvider
+    # IAM Role ARN to assume (defaults to `AWS_ROLE_ARN`).
     getter role_arn : String
+    # Path to the projected OIDC JWT token file (defaults to `AWS_WEB_IDENTITY_TOKEN_FILE`).
     getter token_file : String
+    # STS role session name (defaults to `AWS_ROLE_SESSION_NAME` or `"object-store-s3-session"`).
     getter role_session_name : String
+    # AWS region used to construct the default regional STS endpoint.
     getter region : String
+    # STS endpoint URL (defaults to `"https://sts.<region>.amazonaws.com"`).
     getter sts_endpoint : String
+    # Optional requested session duration in seconds (`DurationSeconds`).
     getter duration_seconds : Int32?
+    # Connect/read/write timeout applied to STS HTTP calls.
     getter timeout : Time::Span
 
     @tls_context : OpenSSL::SSL::Context::Client?
 
+    # Creates an EKS IRSA / STS WebIdentity credentials provider.
     def initialize(
       @role_arn : String = ENV["AWS_ROLE_ARN"]? || "",
       @token_file : String = ENV["AWS_WEB_IDENTITY_TOKEN_FILE"]? || "",
@@ -380,17 +509,30 @@ module ObjectStore
     end
   end
 
-  # Tries multiple `CredentialsProvider`s in order until one succeeds.
+  # Tries multiple `CredentialsProvider`s in order until one succeeds, caching
+  # the last working provider index for fast subsequent lookups.
+  #
+  # ```
+  # chain = ObjectStore::CredentialsProviderChain.default(region: "us-west-2")
+  # creds = chain.credentials
+  # ```
   class CredentialsProviderChain
     include CredentialsProvider
 
+    # Ordered list of providers probed by `#credentials`.
     getter providers : Array(CredentialsProvider)
 
     @active_index = Atomic(Int32).new(-1)
 
+    # Creates a chain that probes *providers* in order.
     def initialize(@providers : Array(CredentialsProvider))
     end
 
+    # Builds the default AWS credential provider chain for *region*:
+    #
+    # 1. `EnvCredentialsProvider` (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / optional `AWS_SESSION_TOKEN`)
+    # 2. `WebIdentityCredentialsProvider` (included when both `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` are set and non-empty)
+    # 3. `ImdsCredentialsProvider` (EC2 IMDSv2)
     def self.default(region : String = "us-east-1") : self
       chain = [] of CredentialsProvider
       chain << EnvCredentialsProvider.new
@@ -407,6 +549,8 @@ module ObjectStore
       new(chain)
     end
 
+    # Returns credentials from the active provider, or probes `#providers` in
+    # order until one succeeds. Raises `ObjectStore::Error` if all providers fail.
     def credentials : S3Credentials
       active = @active_index.get(:acquire)
       if active >= 0 && active < @providers.size
